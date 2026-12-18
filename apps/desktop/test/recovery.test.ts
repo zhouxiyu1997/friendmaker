@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import test from "node:test";
 
 import {
@@ -14,6 +14,7 @@ import { SimulatedAckSender } from "../src/simulator/sender.js";
 import { startWebServer } from "../src/web/server.js";
 import {
   RecoverySessionStore,
+  applyRecoveryProgress,
   applyRecoveryStatus,
 } from "../src/web/recoverySessions.js";
 import type { DrawingProfile, Pixel, PixelMap } from "../src/types.js";
@@ -363,7 +364,7 @@ test("recovery cleanup removes expired completed sessions and orphaned command f
     await store.writeSession(record);
     await writeFile(orphanCommandsFilePath, "P\n", "utf8");
 
-    await store.cleanupSessions();
+    await store.cleanupSessions({ startup: true });
 
     await assert.rejects(access(record.commandsFilePath));
     await assert.rejects(access(resumeFilePath));
@@ -372,6 +373,62 @@ test("recovery cleanup removes expired completed sessions and orphaned command f
   } finally {
     await rm(recoverySessionsRoot, { recursive: true, force: true });
   }
+});
+
+test("progress writes keep the checkpoint table separate and recover after a failed atomic rename", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "friendmaker-progress-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new RecoverySessionStore(root);
+  const checkpoints = Array.from({ length: 1024 }, (_, commandIndex) => ({
+    commandIndex, cursorX: 1, cursorY: 1, brushSize: 1 as const, brushShape: "square" as const,
+    colorIndex: 0, activeSlot: 0,
+  }));
+  const record = await store.createSession({
+    commands: Array(1024).fill("P"),
+    resumePlan: { initialCursor: { x: 1, y: 1 }, inputConfigCommand: "CFG INPUT 65 45 1800", segments: [], checkpoints },
+    sourceLabel: "dots",
+    profileSummary: makeRecoveryProfileSummary(makeProfile()),
+    serialOptions: { baudRate: 115200, ackTimeoutMs: 5000, retries: 1 },
+  });
+  const metadata = path.join(root, `${record.jobId}.resume.json`);
+  const table = path.join(root, `${record.jobId}.checkpoints.json`);
+  applyRecoveryProgress(record, 700);
+  assert.equal(record.lastCheckpoint?.commandIndex, 700);
+  await store.flushSession(record);
+  assert.equal(JSON.parse(await readFile(metadata, "utf8")).resumePlan.checkpoints, undefined);
+  assert.deepEqual((await store.loadSession(record.jobId)).resumePlan.checkpoints, checkpoints);
+  await rm(metadata);
+  await mkdir(metadata);
+  await assert.rejects(store.flushSession(record));
+  await rm(metadata, { recursive: true });
+  await store.flushSession(record);
+  assert.equal((await store.loadSession(record.jobId)).completedCommands, 700);
+  await store.discardSession(record.jobId);
+  await assert.rejects(access(table));
+});
+
+test("the upgrade copies old unfinished jobs once and keeps original files intact", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "friendmaker-import-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const legacy = new RecoverySessionStore(path.join(root, "Documents"));
+  const store = new RecoverySessionStore(path.join(root, "local"));
+  const record = await legacy.createSession({
+    commands: ["P"],
+    resumePlan: { initialCursor: { x: 1, y: 1 }, inputConfigCommand: "CFG INPUT 65 45 1800", segments: [] },
+    sourceLabel: "legacy",
+    profileSummary: makeRecoveryProfileSummary(makeProfile()),
+    serialOptions: { baudRate: 115200, ackTimeoutMs: 5000, retries: 1 },
+  });
+  await store.importLegacySessions(legacy.root);
+  await store.cleanupSessions({ startup: true });
+  const imported = await store.loadSession(record.jobId);
+  assert.equal(imported.status, "recoverable");
+  assert.equal(path.dirname(imported.commandsFilePath), store.root);
+  assert.deepEqual(await store.loadCommands(record.jobId), ["P"]);
+  await store.discardSession(record.jobId);
+  await store.importLegacySessions(legacy.root);
+  assert.deepEqual(await store.listSessions(), []);
+  assert.deepEqual(await legacy.loadCommands(record.jobId), ["P"]);
 });
 
 test("recovery sessions keep unique job ids even within the same millisecond", async () => {

@@ -69,6 +69,15 @@ const repoRoot = path.resolve(__dirname, "..", "..", "..", "..");
 const defaultStaticRoot = path.join(__dirname, "static");
 const defaultFirmwareRoot = resolveDefaultFirmwareRoot();
 const defaultWindowsDriverRoot = resolveDefaultWindowsDriverRoot();
+function resolveLegacyDocumentsRoot(): string {
+  const home = path.join(os.homedir(), "Documents");
+  if (process.platform !== "win32") return home;
+  const { OneDriveConsumer, OneDriveCommercial, OneDrive, USERPROFILE } = process.env;
+  return [OneDriveConsumer, OneDriveCommercial, OneDrive, USERPROFILE]
+    .map((root) => root && path.join(root, "Documents"))
+    .find((dir) => dir && existsSync(dir)) ?? home;
+}
+
 function resolveDefaultRecoverySessionsRoot(): string {
   // Store active recovery checkpoints in local app data (never OneDrive-synced Documents).
   return path.join(os.homedir(), ".friend-maker", "recovery-sessions");
@@ -96,6 +105,7 @@ export interface StartWebServerOptions {
   windowsDriverRoot?: string;
   appDataRoot?: string;
   recoverySessionsRoot?: string;
+  legacyRecoverySessionsRoot?: string;
   toolingPaths?: ToolingConfig;
   onActiveWorkChanged?: (active: boolean) => void;
 }
@@ -2851,6 +2861,14 @@ export async function startWebServer(
       ),
     };
 
+    const legacyRoot = options.legacyRecoverySessionsRoot ?? (options.recoverySessionsRoot
+      ? null
+      : path.join(resolveLegacyDocumentsRoot(), "FriendMaker", "recovery-sessions"));
+    if (legacyRoot) {
+      await webRuntime.recoverySessions.importLegacySessions(legacyRoot).catch((error: unknown) => {
+        console.warn("Could not import older drawing sessions", error);
+      });
+    }
     await webRuntime.recoverySessions.cleanupSessions({ startup: true });
 
     server = createServer(handleRequest);

@@ -181,6 +181,7 @@ async function createMainWindow(): Promise<void> {
     refreshFirmwareRoot: ensureWritableFirmwareRoot,
     appDataRoot: getPlatformIoSafeDataRoot(),
     recoverySessionsRoot: getRecoverySessionsRoot(),
+    legacyRecoverySessionsRoot: path.join(app.getPath("documents"), "FriendMaker", "recovery-sessions"),
     windowsDriverRoot: getWindowsDriverRoot(),
     onActiveWorkChanged: (active) => {
       updatePowerSaveBlocker(active);

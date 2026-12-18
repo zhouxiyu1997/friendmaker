@@ -53,6 +53,7 @@ export interface RecoverySessionRecord {
   profileSummary: RecoveryProfileSummary;
   serialOptions: RecoverySessionSerialOptions;
   resumePlan: ResumePlan;
+  checkpointsInFile?: boolean;
   error: string | null;
 }
 
@@ -130,15 +131,15 @@ function findLatestCheckpoint(
     return null;
   }
 
-  let latest: CommandCheckpoint | null = null;
-  for (const cp of checkpoints) {
-    if (cp.commandIndex <= completedCommands) {
-      latest = cp;
-    } else {
-      break;
-    }
+  // The planner emits checkpoints in command order. Find the last completed one.
+  let low = 0;
+  let high = checkpoints.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (checkpoints[middle]!.commandIndex <= completedCommands) low = middle + 1;
+    else high = middle;
   }
-  return latest;
+  return checkpoints[low - 1] ?? null;
 }
 
 function toSummary(record: RecoverySessionRecord): RecoverySessionSummary {
@@ -222,6 +223,10 @@ export class RecoverySessionStore {
     return this.resolveSessionPath(jobId, ".commands.txt");
   }
 
+  private checkpointsFilePath(jobId: string): string {
+    return this.resolveSessionPath(jobId, ".checkpoints.json");
+  }
+
   private resumeFilePath(jobId: string): string {
     return this.resolveSessionPath(jobId, ".resume.json");
   }
@@ -280,8 +285,44 @@ export class RecoverySessionStore {
       await Promise.all([
         rm(this.resumeFilePath(jobId), { force: true }),
         rm(this.commandsFilePath(jobId), { force: true }),
+        rm(this.checkpointsFilePath(jobId), { force: true }),
       ]);
     });
+  }
+
+  /** Copy unfinished v1 jobs once. Never delete the original or trust paths stored in old JSON. */
+  async importLegacySessions(legacyRoot: string): Promise<void> {
+    if (path.resolve(legacyRoot) === path.resolve(this.rootDirectory)) return;
+    await this.ensureRoot();
+    const local = new Set(await readdir(this.rootDirectory));
+    const marker = ".imported-v1";
+    if (local.has(marker)) return;
+    const entries = await readdir(legacyRoot, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    const files = new Set(entries.filter((entry) => entry.isFile()).map((entry) => entry.name));
+    for (const name of files) {
+      if (!name.endsWith(".resume.json") || local.has(name)) continue;
+      const jobId = name.slice(0, -".resume.json".length);
+      const commandsName = `${jobId}.commands.txt`;
+      if (!files.has(commandsName) || local.has(commandsName)) continue;
+      const metadata = await readFile(path.join(legacyRoot, name), "utf8");
+      let record: RecoverySessionRecord;
+      try {
+        record = JSON.parse(metadata);
+      } catch {
+        continue;
+      }
+      if (record?.version !== 1 || record.jobId !== jobId || !record.resumePlan?.segments ||
+          record.status === "completed" || record.status === "discarded") continue;
+      const commands = await readFile(path.join(legacyRoot, commandsName), "utf8");
+      if (commands.trim().split(/\r?\n/u).length !== record.totalCommands) continue;
+      record.commandsFilePath = this.commandsFilePath(jobId);
+      await this.atomicWriteUtf8(record.commandsFilePath, commands);
+      await this.writeSession(record);
+    }
+    if (files.size) await this.atomicWriteUtf8(path.join(this.rootDirectory, marker), "");
   }
 
   async cleanupSessions(options: RecoverySessionCleanupOptions = {}): Promise<void> {
@@ -289,30 +330,20 @@ export class RecoverySessionStore {
     const now = options.now ?? Date.now();
     const entries = await readdir(this.rootDirectory, { withFileTypes: true });
     const resumeEntries = entries.filter((entry) => entry.isFile() && entry.name.endsWith(".resume.json"));
-    const commandEntries = entries.filter((entry) => entry.isFile() && entry.name.endsWith(".commands.txt"));
-    const tempEntries = entries.filter((entry) => entry.isFile() && entry.name.endsWith(".tmp"));
-    const resumeJobIds = new Set(
-      resumeEntries.map((entry) => entry.name.slice(0, -".resume.json".length)),
-    );
-
-    // Clean orphaned atomic write temp files from prior crashes.
-    for (const entry of tempEntries) {
-      if (options.startup) {
-        await rm(path.join(this.rootDirectory, entry.name), { force: true });
-      }
-    }
-
-    for (const entry of commandEntries) {
-      const jobId = entry.name.slice(0, -".commands.txt".length);
-
-      if (!resumeJobIds.has(jobId)) {
-        await rm(path.join(this.rootDirectory, entry.name), { force: true });
+    const files = new Set(entries.filter((entry) => entry.isFile()).map((entry) => entry.name));
+    // During a live createSession the commands and checkpoints precede their metadata.
+    // Only sweep unpaired files at startup, when no writer is active.
+    if (options.startup) {
+      for (const name of files) {
+        const jobId = /^(.*)\.(?:commands\.txt|checkpoints\.json)$/u.exec(name)?.[1];
+        if (name.endsWith(".tmp") || (jobId && !files.has(`${jobId}.resume.json`))) {
+          await rm(path.join(this.rootDirectory, name), { force: true });
+        }
       }
     }
 
     for (const entry of resumeEntries) {
       const jobId = entry.name.slice(0, -".resume.json".length);
-      const commandsFilePath = this.commandsFilePath(jobId);
       let record: RecoverySessionRecord;
 
       try {
@@ -322,10 +353,9 @@ export class RecoverySessionStore {
         continue;
       }
 
-      try {
-        await readFile(commandsFilePath, "utf8");
-      } catch {
-        await rm(path.join(this.rootDirectory, entry.name), { force: true });
+      if (record?.jobId !== jobId) continue;
+      if (!files.has(`${jobId}.commands.txt`)) {
+        if (options.startup) await this.removeSessionFiles(jobId);
         continue;
       }
 
@@ -386,18 +416,21 @@ export class RecoverySessionStore {
     };
 
     await this.atomicWriteUtf8(commandsFilePath, `${input.commands.join("\n")}\n`);
+    if (input.resumePlan.checkpoints?.length) {
+      await this.atomicWriteUtf8(this.checkpointsFilePath(jobId), JSON.stringify(input.resumePlan.checkpoints));
+      record.checkpointsInFile = true;
+    }
     await this.writeSession(record);
-    this.throttleStates.set(jobId, {
-      lastPersistedAt: now,
-      lastPersistedCompleted: record.completedCommands,
-      lastPersistedSegmentIndex: record.lastCompletedSegmentIndex,
-    });
     return record;
   }
 
   async writeSession(record: RecoverySessionRecord): Promise<void> {
     const targetPath = this.resumeFilePath(record.jobId);
-    const serialized = `${JSON.stringify(record, null, 2)}\n`;
+    // The checkpoint table is immutable and may contain tens of thousands of entries.
+    const metadata = record.checkpointsInFile
+      ? { ...record, resumePlan: { ...record.resumePlan, checkpoints: undefined } }
+      : record;
+    const serialized = `${JSON.stringify(metadata)}\n`;
     const now = Date.now();
     this.throttleStates.set(record.jobId, {
       lastPersistedAt: now,
@@ -410,7 +443,7 @@ export class RecoverySessionStore {
   }
 
   /**
-   * Throttled non-blocking progress persistence: writes at most once every `minIntervalMs` (2s)
+   * Throttled progress persistence: writes at most once every `minIntervalMs` (2s)
    * OR `minCommandDelta` (100 cmds) OR when crossing a segment boundary / final command.
    */
   async scheduleProgressWrite(
@@ -453,7 +486,12 @@ export class RecoverySessionStore {
       await pending.catch(() => undefined);
     }
     const content = await readFile(this.resumeFilePath(jobId), "utf8");
-    return JSON.parse(content) as RecoverySessionRecord;
+    const record = JSON.parse(content) as RecoverySessionRecord;
+    if (record.jobId !== jobId) throw new Error("Invalid recovery session id.");
+    if (record.checkpointsInFile) {
+      record.resumePlan.checkpoints = JSON.parse(await readFile(this.checkpointsFilePath(jobId), "utf8"));
+    }
+    return record;
   }
 
   async loadCommands(jobId: string): Promise<string[]> {
