@@ -16,35 +16,21 @@ int clampPaletteSlotIndex(int index) {
   if (index < 0) {
     return 0;
   }
-
   if (index >= COLOR_PALETTE_SLOT_COUNT) {
     return COLOR_PALETTE_SLOT_COUNT - 1;
   }
-
   return index;
 }
 
 uint8_t clampBasicColorRow(int row) {
-  if (row < 0) {
-    return 0;
-  }
-
-  if (row >= BASIC_COLOR_GRID_ROWS) {
-    return BASIC_COLOR_GRID_ROWS - 1;
-  }
-
+  if (row < 0) return 0;
+  if (row >= BASIC_COLOR_GRID_ROWS) return BASIC_COLOR_GRID_ROWS - 1;
   return static_cast<uint8_t>(row);
 }
 
 uint8_t clampBasicColorCol(int col) {
-  if (col < 0) {
-    return 0;
-  }
-
-  if (col >= BASIC_COLOR_GRID_COLS) {
-    return BASIC_COLOR_GRID_COLS - 1;
-  }
-
+  if (col < 0) return 0;
+  if (col >= BASIC_COLOR_GRID_COLS) return BASIC_COLOR_GRID_COLS - 1;
   return static_cast<uint8_t>(col);
 }
 
@@ -56,7 +42,6 @@ uint8_t scaleChannelToSteps(float value, uint8_t steps) {
   if (steps == 0) {
     return 0;
   }
-
   const float clamped = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
   return static_cast<uint8_t>(roundf(clamped * steps));
 }
@@ -71,7 +56,6 @@ HsvColor rgbToHsv(uint8_t red, uint8_t green, uint8_t blue) {
   const float delta = maxChannel - minChannel;
 
   float hue = 0.0f;
-
   if (delta > 0.0f) {
     if (maxChannel == r) {
       hue = 60.0f * fmodf(((g - b) / delta), 6.0f);
@@ -81,7 +65,6 @@ HsvColor rgbToHsv(uint8_t red, uint8_t green, uint8_t blue) {
       hue = 60.0f * (((r - g) / delta) + 4.0f);
     }
   }
-
   if (hue < 0.0f) {
     hue += 360.0f;
   }
@@ -93,16 +76,16 @@ HsvColor rgbToHsv(uint8_t red, uint8_t green, uint8_t blue) {
   };
 }
 
-bool pressPaletteMenuButton(ControllerTransport &transport, ControllerButton button) {
-  return transport.pressButtonReliable(
-      button, COLOR_PALETTE_MENU_PRESS_DURATION_MS, COLOR_PALETTE_MENU_INPUT_DELAY_MS);
-}
-
 }  // namespace
 
 SwitchController::SwitchController(ControllerTransport &transport) : transport_(transport) {}
 
+bool SwitchController::checkAbortTrampoline(void *ctx) {
+  return static_cast<const SwitchController *>(ctx)->abortRequested_;
+}
+
 void SwitchController::begin() {
+  transport_.setAbortCheck(&SwitchController::checkAbortTrampoline, this);
   transport_.begin();
   resetBasicPaletteTracking();
 }
@@ -114,58 +97,191 @@ void SwitchController::configureInputTiming(
   homeMs_ = homeMs;
 }
 
-void SwitchController::waitUntilReady() const {
-  while (paused_) {
-    delay(10);
+void SwitchController::configureTiming(
+    uint16_t pressMs,
+    uint16_t delayMs,
+    bool hasMenuTiming,
+    uint16_t menuPressMs,
+    uint16_t menuDelayMs) {
+  buttonPressMs_ = pressMs;
+  inputDelayMs_ = delayMs;
+  if (hasMenuTiming) {
+    menuPressMs_ = menuPressMs;
+    menuDelayMs_ = menuDelayMs;
   }
 }
 
-bool SwitchController::moveHome() {
-  waitUntilReady();
-  if (!transport_.moveDirection(-1, 0, homeMs_, inputDelayMs_)) {
+bool SwitchController::waitUntilReady() {
+  if (abortRequested_) {
+    return false;
+  }
+  if (!paused_) {
+    return true;
+  }
+  // Release any held button/stick immediately when entering paused state.
+  transport_.releaseAll(0);
+  while (paused_) {
+    if (abortRequested_) {
+      return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+  return !abortRequested_;
+}
+
+bool SwitchController::waitAbortableMs(uint16_t durationMs) {
+  if (durationMs == 0) {
+    return !abortRequested_;
+  }
+  const uint32_t startMs = millis();
+  while (static_cast<uint32_t>(millis() - startMs) < durationMs) {
+    if (abortRequested_) {
+      return false;
+    }
+    if (paused_) {
+      if (!waitUntilReady()) {
+        return false;
+      }
+      // Do not burn remaining wait time while paused; resume cleanly.
+      break;
+    }
+    const uint32_t rem = durationMs - static_cast<uint32_t>(millis() - startMs);
+    vTaskDelay(pdMS_TO_TICKS(rem > 5 ? 5 : rem));
+  }
+  return !abortRequested_;
+}
+
+bool SwitchController::pressPaletteMenuButton(ControllerButton button) {
+  if (!waitUntilReady()) {
+    return false;
+  }
+  return transport_.pressButtonReliable(button, menuPressMs_, menuDelayMs_);
+}
+
+bool SwitchController::openPaletteSlot(int slotIndex) {
+  // 1. Y opens the right-side palette selector.
+  if (!pressPaletteMenuButton(ControllerButton::Y)) {
+    return false;
+  }
+  if (!waitAbortableMs(COLOR_PALETTE_MENU_OPEN_SETTLE_MS)) {
     return false;
   }
 
-  return transport_.moveDirection(0, -1, homeMs_, inputDelayMs_);
-}
+  // 2. Fast deterministic bottom-clamp hold (550ms instead of 18x 255ms = 4.6s!).
+  if (!waitUntilReady()) {
+    return false;
+  }
+  if (!transport_.pressButtonReliable(
+          ControllerButton::DpadDown, COLOR_PALETTE_RESET_BOTTOM_HOLD_MS, menuDelayMs_)) {
+    return false;
+  }
 
-bool SwitchController::moveCursor(int dx, int dy) {
-  waitUntilReady();
-
-  const ControllerButton horizontalButton = dx < 0 ? ControllerButton::DpadLeft : ControllerButton::DpadRight;
-  const ControllerButton verticalButton = dy < 0 ? ControllerButton::DpadUp : ControllerButton::DpadDown;
-
-  for (int index = 0; index < abs(dx); index += 1) {
-    if (!transport_.pressButton(horizontalButton, buttonPressMs_, inputDelayMs_)) {
+  // 3. Step up discretely from bottom slot (8) to requested slotIndex.
+  for (int step = 0; step < (COLOR_PALETTE_SLOT_COUNT - 1 - slotIndex); step += 1) {
+    if (!pressPaletteMenuButton(ControllerButton::DpadUp)) {
       return false;
     }
   }
-
-  for (int index = 0; index < abs(dy); index += 1) {
-    if (!transport_.pressButton(verticalButton, buttonPressMs_, inputDelayMs_)) {
-      return false;
-    }
-  }
-
   return true;
 }
 
+bool SwitchController::moveHome() {
+  if (!waitUntilReady()) {
+    return false;
+  }
+  if (!transport_.moveDirection(-1, 0, homeMs_, inputDelayMs_)) {
+    return false;
+  }
+  if (!waitUntilReady()) {
+    return false;
+  }
+  return transport_.moveDirection(0, -1, homeMs_, inputDelayMs_);
+}
+
+bool SwitchController::moveCursor(int dx, int dy, MoveMode mode) {
+  if (!waitUntilReady()) {
+    return false;
+  }
+  if (dx == 0 && dy == 0) {
+    return true;
+  }
+
+  const ControllerButton horizontalButton =
+      dx < 0 ? ControllerButton::DpadLeft : ControllerButton::DpadRight;
+  const ControllerButton verticalButton =
+      dy < 0 ? ControllerButton::DpadUp : ControllerButton::DpadDown;
+
+  int remX = abs(dx);
+  int remY = abs(dy);
+
+  if (mode == MoveMode::Diagonal && remX > 0 && remY > 0) {
+    const int diagSteps = remX < remY ? remX : remY;
+    const uint32_t diagMask =
+        controllerButtonMask(horizontalButton) | controllerButtonMask(verticalButton);
+    for (int i = 0; i < diagSteps; ++i) {
+      if (!waitUntilReady()) {
+        return false;
+      }
+      if (!transport_.pressButtons(diagMask, buttonPressMs_, inputDelayMs_)) {
+        return false;
+      }
+    }
+    remX -= diagSteps;
+    remY -= diagSteps;
+  }
+
+  auto moveAxis = [&](ControllerButton btn, int steps) -> bool {
+    if (steps <= 0) {
+      return true;
+    }
+    if (mode == MoveMode::Hold && steps >= HOLD_MOVE_MIN_STEPS) {
+      if (!waitUntilReady()) {
+        return false;
+      }
+      const uint32_t holdMs = static_cast<uint32_t>(HOLD_MOVE_INITIAL_DELAY_MS) +
+                              static_cast<uint32_t>(steps - 1) * HOLD_MOVE_PER_STEP_MS;
+      const uint16_t clampedHold = holdMs > 60000u ? 60000u : static_cast<uint16_t>(holdMs);
+      return transport_.pressButton(btn, clampedHold, inputDelayMs_);
+    }
+    for (int index = 0; index < steps; index += 1) {
+      if (!waitUntilReady()) {
+        return false;
+      }
+      if (!transport_.pressButton(btn, buttonPressMs_, inputDelayMs_)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  if (!moveAxis(horizontalButton, remX)) {
+    return false;
+  }
+  return moveAxis(verticalButton, remY);
+}
+
 bool SwitchController::moveStick(int x, int y, uint16_t holdMs) {
-  waitUntilReady();
+  if (!waitUntilReady()) {
+    return false;
+  }
   return transport_.moveDirection(x, y, holdMs, inputDelayMs_);
 }
 
 bool SwitchController::drawStroke() {
-  waitUntilReady();
+  if (!waitUntilReady()) {
+    return false;
+  }
   return transport_.pressButton(ControllerButton::A, buttonPressMs_, inputDelayMs_);
 }
 
 bool SwitchController::drawLine(int dx, int dy, uint8_t stride) {
-  waitUntilReady();
+  (void)stride;  // Continuous held-A stepping paints every swept cell for all brush strides.
+  if (!waitUntilReady()) {
+    return false;
+  }
 
   const bool horizontal = dx != 0;
   const int steps = abs(horizontal ? dx : dy);
-
   if (steps == 0) {
     return false;
   }
@@ -173,66 +289,110 @@ bool SwitchController::drawLine(int dx, int dy, uint8_t stride) {
   const ControllerButton directionButton = horizontal
       ? (dx < 0 ? ControllerButton::DpadLeft : ControllerButton::DpadRight)
       : (dy < 0 ? ControllerButton::DpadUp : ControllerButton::DpadDown);
-  const uint32_t comboMask =
-      controllerButtonMask(ControllerButton::A) | controllerButtonMask(directionButton);
+  const uint32_t aMask = controllerButtonMask(ControllerButton::A);
+  const uint32_t comboMask = aMask | controllerButtonMask(directionButton);
 
-  if (!transport_.pressButton(ControllerButton::A, buttonPressMs_, inputDelayMs_)) {
+  // Stamp start pixel with A held continuously.
+  if (!transport_.setHeldState(aMask, 0, 0, buttonPressMs_)) {
+    transport_.releaseAll(0);
     return false;
   }
 
-  if (stride > 1 && steps % stride == 0) {
-    const int hopCount = steps / stride;
-
-    // Square-brush stride lines still walk the canvas one grid cell at a time.
-    // The stride only reduces how often we press A to paint the next tile.
-    for (int hop = 0; hop < hopCount; hop += 1) {
-      for (uint8_t moveStep = 0; moveStep < stride; moveStep += 1) {
-        if (!transport_.pressButton(directionButton, buttonPressMs_, inputDelayMs_)) {
-          return false;
-        }
+  for (int step = 0; step < steps; step += 1) {
+    if (paused_ || abortRequested_) {
+      transport_.releaseAll(0);
+      if (!waitUntilReady()) {
+        return false;
       }
-
-      if (!transport_.pressButton(ControllerButton::A, buttonPressMs_, inputDelayMs_)) {
+      if (!transport_.setHeldState(aMask, 0, 0, buttonPressMs_)) {
+        transport_.releaseAll(0);
         return false;
       }
     }
-
-    return true;
-  }
-
-  for (int step = 0; step < steps; step += 1) {
-    if (!transport_.pressButtons(comboMask, buttonPressMs_, inputDelayMs_)) {
+    if (!transport_.setHeldState(comboMask, 0, 0, buttonPressMs_)) {
+      transport_.releaseAll(0);
+      return false;
+    }
+    if (!transport_.setHeldState(aMask, 0, 0, inputDelayMs_)) {
+      transport_.releaseAll(0);
       return false;
     }
   }
 
-  return true;
+  return transport_.releaseAll(inputDelayMs_);
+}
+
+bool SwitchController::drawPolyline(const PolySegment *segments, uint8_t count) {
+  if (segments == nullptr || count == 0) {
+    return false;
+  }
+  if (!waitUntilReady()) {
+    return false;
+  }
+
+  const uint32_t aMask = controllerButtonMask(ControllerButton::A);
+  if (!transport_.setHeldState(aMask, 0, 0, buttonPressMs_)) {
+    transport_.releaseAll(0);
+    return false;
+  }
+
+  for (uint8_t segIdx = 0; segIdx < count; ++segIdx) {
+    const uint32_t comboMask = aMask | polyDirectionMask(segments[segIdx].dir);
+    for (uint16_t step = 0; step < segments[segIdx].steps; ++step) {
+      if (paused_ || abortRequested_) {
+        transport_.releaseAll(0);
+        if (!waitUntilReady()) {
+          return false;
+        }
+        if (!transport_.setHeldState(aMask, 0, 0, buttonPressMs_)) {
+          transport_.releaseAll(0);
+          return false;
+        }
+      }
+      if (!transport_.setHeldState(comboMask, 0, 0, buttonPressMs_)) {
+        transport_.releaseAll(0);
+        return false;
+      }
+      if (!transport_.setHeldState(aMask, 0, 0, inputDelayMs_)) {
+        transport_.releaseAll(0);
+        return false;
+      }
+    }
+  }
+
+  return transport_.releaseAll(inputDelayMs_);
 }
 
 bool SwitchController::pressButton(ControllerButton button) {
-  waitUntilReady();
+  if (!waitUntilReady()) {
+    return false;
+  }
   return transport_.pressButton(button, buttonPressMs_, inputDelayMs_);
 }
 
 bool SwitchController::holdButton(ControllerButton button, uint16_t holdMs) {
-  waitUntilReady();
+  if (!waitUntilReady()) {
+    return false;
+  }
   return transport_.pressButton(button, holdMs, inputDelayMs_);
 }
 
 bool SwitchController::tapButton(ControllerButton button, uint16_t count) {
-  waitUntilReady();
-
   for (uint16_t step = 0; step < count; step += 1) {
+    if (!waitUntilReady()) {
+      return false;
+    }
     if (!transport_.pressButton(button, buttonPressMs_, inputDelayMs_)) {
       return false;
     }
   }
-
   return true;
 }
 
 bool SwitchController::pressButtons(uint32_t buttonsMask) {
-  waitUntilReady();
+  if (!waitUntilReady()) {
+    return false;
+  }
   return transport_.pressButtons(buttonsMask, buttonPressMs_, inputDelayMs_);
 }
 
@@ -241,218 +401,222 @@ void SwitchController::resetBasicPaletteTracking() {
     basicPaletteSlotRows_[slot] = BASIC_COLOR_INITIAL_SLOT_ROWS[slot];
     basicPaletteSlotCols_[slot] = BASIC_COLOR_INITIAL_SLOT_COLS[slot];
   }
-
   basicPaletteTrackingReady_ = true;
 }
 
 bool SwitchController::selectColor(int index) {
-  waitUntilReady();
   const int slotIndex = clampPaletteSlotIndex(index);
-
-  // Drawing page flow:
-  // 1. Y opens the palette selector.
-  // 2. The selector has extra non-palette entries above the 9 palette slots,
-  //    so we normalize by pushing all the way to the bottom palette slot first.
-  // 3. Up moves back to the requested palette slot.
-  // 3. A applies the current slot.
-  // 4. B closes the palette selector and returns to drawing.
-  if (!pressPaletteMenuButton(transport_, ControllerButton::Y)) {
+  if (!openPaletteSlot(slotIndex)) {
     return false;
   }
-  delay(COLOR_PALETTE_MENU_OPEN_SETTLE_MS);
-
-  for (int step = 0; step < COLOR_PALETTE_RESET_TO_BOTTOM_STEPS; step += 1) {
-    if (!pressPaletteMenuButton(transport_, ControllerButton::DpadDown)) {
-      return false;
-    }
-  }
-
-  for (int step = 0; step < (COLOR_PALETTE_SLOT_COUNT - 1 - slotIndex); step += 1) {
-    if (!pressPaletteMenuButton(transport_, ControllerButton::DpadUp)) {
-      return false;
-    }
-  }
-
-  if (!pressPaletteMenuButton(transport_, ControllerButton::A) ||
-      !pressPaletteMenuButton(transport_, ControllerButton::B)) {
+  if (!pressPaletteMenuButton(ControllerButton::A) ||
+      !pressPaletteMenuButton(ControllerButton::B)) {
     return false;
   }
-  delay(inputDelayMs_);
-  return true;
+  return waitAbortableMs(inputDelayMs_);
 }
 
 bool SwitchController::configurePaletteSlot(int index, uint8_t red, uint8_t green, uint8_t blue) {
-  waitUntilReady();
-
   const int slotIndex = clampPaletteSlotIndex(index);
   const HsvColor hsv = rgbToHsv(red, green, blue);
   const float hueRatio = hsv.hue <= 0.0f ? 0.0f : ((360.0f - hsv.hue) / 360.0f);
-  const uint8_t hueSteps =
-      static_cast<uint8_t>(roundf(hueRatio * COLOR_PALETTE_EDITOR_HUE_STEP_COUNT));
   const uint8_t saturationSteps =
       scaleChannelToSteps(hsv.saturation, COLOR_PALETTE_EDITOR_SATURATION_STEP_COUNT);
+  // Pure grayscale (saturation == 0): hue is visually irrelevant, so skip hue reset + ZR taps!
+  const bool isGrayscale = (saturationSteps == 0);
+  const uint8_t hueSteps = isGrayscale
+      ? 0u
+      : static_cast<uint8_t>(roundf(hueRatio * COLOR_PALETTE_EDITOR_HUE_STEP_COUNT));
   const uint8_t valueDropSteps =
       scaleChannelToSteps(1.0f - hsv.value, COLOR_PALETTE_EDITOR_VALUE_STEP_COUNT);
 
-  // Palette selection page.
-  if (!pressPaletteMenuButton(transport_, ControllerButton::Y)) {
+  if (!openPaletteSlot(slotIndex)) {
     return false;
   }
-  delay(COLOR_PALETTE_MENU_OPEN_SETTLE_MS);
 
-  for (int step = 0; step < COLOR_PALETTE_RESET_TO_BOTTOM_STEPS; step += 1) {
-    if (!pressPaletteMenuButton(transport_, ControllerButton::DpadDown)) {
-      return false;
-    }
-  }
-
-  for (int step = 0; step < (COLOR_PALETTE_SLOT_COUNT - 1 - slotIndex); step += 1) {
-    if (!pressPaletteMenuButton(transport_, ControllerButton::DpadUp)) {
-      return false;
-    }
-  }
-
-  // Enter palette editor for the current slot.
-  if (!pressPaletteMenuButton(transport_, ControllerButton::Y)) {
+  // Enter palette editor and switch to custom-color tab (R).
+  if (!pressPaletteMenuButton(ControllerButton::Y)) {
     return false;
   }
-  delay(COLOR_PALETTE_EDITOR_OPEN_SETTLE_MS);
-
-  // The editor opens on the basic-color tab by default. Switch to the
-  // custom-color tab before starting the reset and HSV adjustment flow.
-  if (!pressPaletteMenuButton(transport_, ControllerButton::R)) {
+  if (!waitAbortableMs(COLOR_PALETTE_EDITOR_OPEN_SETTLE_MS)) {
     return false;
   }
-  delay(BASIC_COLOR_TAB_SETTLE_MS);
+  if (!pressPaletteMenuButton(ControllerButton::R)) {
+    return false;
+  }
+  if (!waitAbortableMs(BASIC_COLOR_TAB_SETTLE_MS)) {
+    return false;
+  }
 
-  // Reset the editor state so every slot starts from the same origin:
-  // move the analog cursor to the top-left of the color square, then
-  // drive the hue slider back to its left-most stop.
+  // Reset value to top (stick Up 1500ms).
+  if (!waitUntilReady()) {
+    return false;
+  }
   if (!transport_.moveDirection(0, -1, COLOR_PALETTE_EDITOR_RESET_UP_HOLD_MS, inputDelayMs_)) {
     return false;
   }
 
-  if (!transport_.moveDirection(-1, 0, COLOR_PALETTE_EDITOR_RESET_LEFT_HOLD_MS, inputDelayMs_)) {
+  // Reset saturation to left (stick Left 3000ms), overlapping ZL hue reset when chromatic!
+  if (!waitUntilReady()) {
     return false;
   }
-
-  if (!transport_.pressButton(
-          ControllerButton::ZL, COLOR_PALETTE_EDITOR_HUE_RESET_HOLD_MS, inputDelayMs_)) {
-    return false;
+  if (isGrayscale) {
+    if (!transport_.moveDirection(-1, 0, COLOR_PALETTE_EDITOR_RESET_LEFT_HOLD_MS, inputDelayMs_)) {
+      return false;
+    }
+  } else {
+    const uint32_t zlMask = controllerButtonMask(ControllerButton::ZL);
+    if (!transport_.setHeldState(zlMask, -1, 0, COLOR_PALETTE_EDITOR_RESET_LEFT_HOLD_MS, true)) {
+      transport_.releaseAll(0);
+      return false;
+    }
+    if (!transport_.releaseAll(COLOR_PALETTE_EDITOR_HUE_RESET_SETTLE_MS)) {
+      return false;
+    }
   }
-  delay(COLOR_PALETTE_EDITOR_HUE_RESET_SETTLE_MS);
 
   for (int step = 0; step < hueSteps; step += 1) {
+    if (!waitUntilReady()) {
+      return false;
+    }
     if (!transport_.pressButton(ControllerButton::ZR, buttonPressMs_, inputDelayMs_)) {
       return false;
     }
   }
 
   if (saturationSteps > 0) {
+    if (!waitUntilReady()) {
+      return false;
+    }
     if (!transport_.moveDirection(
-            1, 0, static_cast<uint16_t>(saturationSteps) * COLOR_PALETTE_EDITOR_MOVE_STEP_MS, inputDelayMs_)) {
+            1,
+            0,
+            static_cast<uint16_t>(saturationSteps) * COLOR_PALETTE_EDITOR_MOVE_STEP_MS,
+            inputDelayMs_)) {
       return false;
     }
   }
 
   for (uint16_t step = 0; step < valueDropSteps; step += 1) {
+    if (!waitUntilReady()) {
+      return false;
+    }
     if (!transport_.pressButton(ControllerButton::DpadDown, buttonPressMs_, inputDelayMs_)) {
       return false;
     }
   }
 
-  // Exit editor, apply the slot, then go back to drawing mode.
-  if (!pressPaletteMenuButton(transport_, ControllerButton::B) ||
-      !pressPaletteMenuButton(transport_, ControllerButton::A) ||
-      !pressPaletteMenuButton(transport_, ControllerButton::B)) {
+  if (!pressPaletteMenuButton(ControllerButton::B) ||
+      !pressPaletteMenuButton(ControllerButton::A) ||
+      !pressPaletteMenuButton(ControllerButton::B)) {
     return false;
   }
-  delay(inputDelayMs_);
-  return true;
+  return waitAbortableMs(inputDelayMs_);
 }
 
 bool SwitchController::configureBasicPaletteSlot(int index, uint8_t row, uint8_t col) {
-  waitUntilReady();
-
   const int slotIndex = clampPaletteSlotIndex(index);
   const uint8_t targetRow = clampBasicColorRow(row);
   const uint8_t targetCol = clampBasicColorCol(col);
-  const uint8_t currentRow = basicPaletteTrackingReady_ ? basicPaletteSlotRows_[slotIndex] : BASIC_COLOR_INITIAL_SLOT_ROWS[slotIndex];
-  const uint8_t currentCol = basicPaletteTrackingReady_ ? basicPaletteSlotCols_[slotIndex] : BASIC_COLOR_INITIAL_SLOT_COLS[slotIndex];
+  const uint8_t currentRow = basicPaletteTrackingReady_ ? basicPaletteSlotRows_[slotIndex]
+                                                        : BASIC_COLOR_INITIAL_SLOT_ROWS[slotIndex];
+  const uint8_t currentCol = basicPaletteTrackingReady_ ? basicPaletteSlotCols_[slotIndex]
+                                                        : BASIC_COLOR_INITIAL_SLOT_COLS[slotIndex];
   const int rowDelta = basicColorDelta(currentRow, targetRow);
   const int colDelta = basicColorDelta(currentCol, targetCol);
 
-  if (!pressPaletteMenuButton(transport_, ControllerButton::Y)) {
+  if (!openPaletteSlot(slotIndex)) {
     return false;
   }
-  delay(COLOR_PALETTE_MENU_OPEN_SETTLE_MS);
 
-  for (int step = 0; step < COLOR_PALETTE_RESET_TO_BOTTOM_STEPS; step += 1) {
-    if (!pressPaletteMenuButton(transport_, ControllerButton::DpadDown)) {
-      return false;
-    }
-  }
-
-  for (int step = 0; step < (COLOR_PALETTE_SLOT_COUNT - 1 - slotIndex); step += 1) {
-    if (!pressPaletteMenuButton(transport_, ControllerButton::DpadUp)) {
-      return false;
-    }
-  }
-
-  if (!pressPaletteMenuButton(transport_, ControllerButton::Y)) {
+  if (!pressPaletteMenuButton(ControllerButton::Y)) {
     return false;
   }
-  delay(COLOR_PALETTE_EDITOR_OPEN_SETTLE_MS);
-
-  // Keep track of each slot's current row/column and move by direct deltas.
-  // We intentionally do not treat the basic-color page as a circular grid,
-  // because some game states can expose extra swatches outside the regular
-  // 7x12 arrangement and wrap-around assumptions become unsafe.
-  if (!pressPaletteMenuButton(transport_, ControllerButton::L)) {
+  if (!waitAbortableMs(COLOR_PALETTE_EDITOR_OPEN_SETTLE_MS)) {
     return false;
   }
-  delay(BASIC_COLOR_TAB_SETTLE_MS);
 
-  const ControllerButton verticalButton = rowDelta < 0 ? ControllerButton::DpadUp : ControllerButton::DpadDown;
-  const ControllerButton horizontalButton = colDelta < 0 ? ControllerButton::DpadLeft : ControllerButton::DpadRight;
+  if (!pressPaletteMenuButton(ControllerButton::L)) {
+    return false;
+  }
+  if (!waitAbortableMs(BASIC_COLOR_TAB_SETTLE_MS)) {
+    return false;
+  }
+
+  const ControllerButton verticalButton =
+      rowDelta < 0 ? ControllerButton::DpadUp : ControllerButton::DpadDown;
+  const ControllerButton horizontalButton =
+      colDelta < 0 ? ControllerButton::DpadLeft : ControllerButton::DpadRight;
 
   for (int step = 0; step < abs(rowDelta); step += 1) {
-    if (!pressPaletteMenuButton(transport_, verticalButton)) {
+    if (!pressPaletteMenuButton(verticalButton)) {
       return false;
     }
   }
 
   for (int step = 0; step < abs(colDelta); step += 1) {
-    if (!pressPaletteMenuButton(transport_, horizontalButton)) {
+    if (!pressPaletteMenuButton(horizontalButton)) {
       return false;
     }
   }
 
-  // In the basic-color picker, pressing A on the target swatch immediately
-  // applies the color and returns to the canvas.
-  if (!pressPaletteMenuButton(transport_, ControllerButton::A)) {
+  if (!pressPaletteMenuButton(ControllerButton::A)) {
     return false;
   }
 
   basicPaletteSlotRows_[slotIndex] = targetRow;
   basicPaletteSlotCols_[slotIndex] = targetCol;
   basicPaletteTrackingReady_ = true;
-  delay(inputDelayMs_);
-  return true;
+  return waitAbortableMs(inputDelayMs_);
 }
 
+bool SwitchController::waitMs(uint16_t durationMs) { return waitAbortableMs(durationMs); }
+
 bool SwitchController::resetBluetooth(bool reconnectLastPeer) {
-  waitUntilReady();
+  if (!waitUntilReady()) {
+    return false;
+  }
   return transport_.resetConnection(reconnectLastPeer);
 }
 
 bool SwitchController::clearBluetoothPeer() { return transport_.clearStoredPeer(); }
 
-void SwitchController::pause() { paused_ = true; }
+bool SwitchController::setBluetoothProfile(BtProfileMode mode) {
+  return transport_.setBtProfile(mode);
+}
+
+void SwitchController::setVerboseInputLogging(bool enabled) {
+  transport_.setVerboseInputLogging(enabled);
+}
+
+void SwitchController::setQuietLogging(bool quiet) { transport_.setQuietLogging(quiet); }
+
+void SwitchController::pause() {
+  paused_ = true;
+  transport_.releaseAll(0);
+}
 
 void SwitchController::resume() { paused_ = false; }
 
-void SwitchController::end() { paused_ = false; }
+void SwitchController::requestAbort() {
+  abortRequested_ = true;
+  paused_ = false;
+  transport_.releaseAll(0);
+}
+
+void SwitchController::clearAbort() { abortRequested_ = false; }
+
+void SwitchController::end() {
+  paused_ = false;
+  abortRequested_ = false;
+  transport_.releaseAll(0);
+}
+
+void SwitchController::serviceBackground(AsyncLogSink logSink, void *logCtx) {
+  transport_.serviceBackground(logSink, logCtx);
+}
+
+BtTransportTelemetry SwitchController::getTelemetry() const { return transport_.getTelemetry(); }
 
 void SwitchController::printTransportStatus(Print &output) const {
   transport_.printStatus(output);
