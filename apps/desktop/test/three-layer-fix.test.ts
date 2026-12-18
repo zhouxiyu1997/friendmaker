@@ -426,15 +426,15 @@ test("dynamic timeouts follow CFG INPUT timing with proportional jitter headroom
   assert.equal(getAckTimeoutForCommand("CFG INPUT 100 100 1800", 500, timing), 500);
   assert.equal(getAckTimeoutForCommand("M 3 0", 500, timing), 3_750);
   assert.equal(getAckTimeoutForCommand("L 3 0", 500, timing), 4_000);
-  assert.equal(getAckTimeoutForCommand("L 6 0 3", 500, timing), 4_750);
+  assert.equal(getAckTimeoutForCommand("L 6 0 3", 500, timing), 5_250);
   assert.equal(getAckTimeoutForCommand("W 3000", 500, timing), 4_000);
   assert.equal(getAckTimeoutForCommand("H", 500, timing), 4_700);
 });
 
-test("stride line timeouts reflect continuous held-A execution with proportional headroom", () => {
+test("stride line timeouts cover discrete stamps with proportional headroom", () => {
   const timing = { buttonPressMs: 65, inputDelayMs: 45, homeMs: 1800 };
 
-  assert.equal(getAckTimeoutForCommand("L -38 0 19", 500, timing), 8_363);
+  assert.equal(getAckTimeoutForCommand("L -38 0 19", 500, timing), 8_638);
 });
 
 test("serial sender negotiates Protocol v2 and only pulses reset for ROM bootloader recovery", async () => {
@@ -523,7 +523,7 @@ test("controller input report failures are not retried", async () => {
 
 test("simulated stride lines keep the endpoint but only add one draw per stride chunk", async () => {
   const lines: string[] = [];
-  const sender = new SimulatedAckSender();
+  const sender = new SimulatedAckSender({ initialBrushSize: 1, initialBrushShape: "square" });
 
   await sender.send(["L 6 0 3", "I"], {
     ackTimeoutMs: 5_000,
@@ -533,6 +533,7 @@ test("simulated stride lines keep the endpoint but only add one draw per stride 
   });
 
   assert.match(lines.at(-1) ?? "", /INFO transport=simulated-device x=6 y=0 color=0 draws=3$/u);
+  assert.deepEqual([...sender.getFramebuffer().slice(0, 7)], [0, -1, -1, 0, -1, -1, 0]);
 });
 
 test("congested controller send-report warnings are recognized as execution-fatal", () => {

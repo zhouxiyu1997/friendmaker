@@ -909,8 +909,7 @@ export class SimulatedDevice {
         }
       }
       this.state.drawCount += metrics.drawCount;
-      const durationMs =
-        this.state.timing.buttonPressMs + metrics.steps * stepMs + this.state.timing.inputDelayMs;
+      const durationMs = metrics.actionCount * stepMs;
       this.state.simulatedTimeMs += durationMs;
       this.state.totalCommandsExecuted += 1;
       return { ok: true, lines, simulatedDurationMs: durationMs };

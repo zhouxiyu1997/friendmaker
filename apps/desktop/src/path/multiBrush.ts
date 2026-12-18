@@ -16,6 +16,7 @@ import {
   type DrawCommand,
 } from "../protocol/commands.js";
 import {
+  getLineCommandMetrics,
   POLY_DIRECTION_DELTAS,
   POLY_MAX_STEPS,
   POLY_MAX_TOKENS,
@@ -132,7 +133,9 @@ export function expandPixelMapToCanvas(
   const colorGrid = new Int32Array(width * height).fill(-1);
   const hexByColorIndex = new Map<number, string>();
   const countByColorIndex = new Map<number, number>();
-  const skipWhite = Boolean(options.skipWhiteBackground) && profile.colorMode !== "mono";
+  // With transparency, opaque white can be the subject (e.g. white lettering).
+  const skipWhite = Boolean(options.skipWhiteBackground) && profile.colorMode !== "mono" &&
+    !pixelMap.some((row) => row.some((pixel) => pixel.alpha === 0));
   let skippedWhitePixels = 0;
 
   for (const row of pixelMap) {
@@ -1360,7 +1363,7 @@ export function rasterizeCommandsToCanvas(
         fillCount += 1;
         break;
       case "line": {
-        const steps = Math.abs(command.dx) + Math.abs(command.dy);
+        const { steps, usesDiscreteStride, stride } = getLineCommandMetrics(command.dx, command.dy, command.stride);
         const stepX = command.dx === 0 ? 0 : command.dx > 0 ? 1 : -1;
         const stepY = command.dy === 0 ? 0 : command.dy > 0 ? 1 : -1;
         stampAt(cursorX, cursorY);
@@ -1368,6 +1371,7 @@ export function rasterizeCommandsToCanvas(
         for (let s = 0; s < steps; s += 1) {
           cursorX += stepX;
           cursorY += stepY;
+          if (usesDiscreteStride && (s + 1) % stride !== 0) continue;
           stampAt(cursorX, cursorY);
           paintSteps += 1;
         }

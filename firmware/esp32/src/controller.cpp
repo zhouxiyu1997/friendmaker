@@ -278,7 +278,6 @@ bool SwitchController::drawStroke() {
 }
 
 bool SwitchController::drawLine(int dx, int dy, uint8_t stride) {
-  (void)stride;  // Continuous held-A stepping paints every swept cell for all brush strides.
   if (!waitUntilReady()) {
     return false;
   }
@@ -294,6 +293,20 @@ bool SwitchController::drawLine(int dx, int dy, uint8_t stride) {
       : (dy < 0 ? ControllerButton::DpadUp : ControllerButton::DpadDown);
   const uint32_t aMask = controllerButtonMask(ControllerButton::A);
   const uint32_t comboMask = aMask | controllerButtonMask(directionButton);
+
+  // A legacy script can request separate stamps even with the 1px brush.
+  // Generated continuous strokes omit stride and keep the fast held-A path.
+  if (stride > 1 && steps % stride == 0) {
+    if (!drawStroke()) return false;
+    for (int step = 1; step <= steps; ++step) {
+      if (!waitUntilReady() ||
+          !transport_.pressButton(directionButton, buttonPressMs_, inputDelayMs_)) {
+        return false;
+      }
+      if (step % stride == 0 && !drawStroke()) return false;
+    }
+    return true;
+  }
 
   // Stamp start pixel with A held continuously.
   if (!transport_.setHeldState(aMask, 0, 0, buttonPressMs_)) {

@@ -19,6 +19,7 @@ import {
   DEFAULT_PALETTE_SLOT_CELLS,
   OFFICIAL_COLOR_GRID,
 } from "../src/config/officialPalette.js";
+import { poleOfInaccessibility } from "../src/path/contourFill.js";
 import { pixelizeImage } from "../src/image/pixelize.js";
 import {
   expandPixelMapToCanvas,
@@ -319,6 +320,9 @@ test("FILL command serialization, parsing, bounds validation, and timing estimat
   });
 
   // Invalid bounds or syntax rejected
+  for (const switchSettleMs of [0, 99, 3001]) {
+    assert.throws(() => serializeCommand(fillCommand({ switchSettleMs })), /FILL/u);
+  }
   assert.equal(parseFillCommand("FILL 99 600 650"), null);
   assert.equal(parseFillCommand("FILL 3001 600 650"), null);
   assert.equal(parseFillCommand("FILL 650 5001 650"), null);
@@ -349,6 +353,30 @@ test("FILL command serialization, parsing, bounds validation, and timing estimat
   );
   // 4*240 + 650 + (100+150+600) + 3*240 + 650 = 960 + 650 + 850 + 720 + 650 = 3830ms
   assert.equal(conservativeSubmenuMs, 3830);
+});
+
+test("CFG INPUT leaves menu timing unchanged and small rectangles keep faster brush plans", () => {
+  const profile = makeProfile({
+    canvasWidth: 256, canvasHeight: 256, brushSize: 1, colorMode: "mono",
+    turbo: { ...DEFAULT_TURBO_OPTIONS, contourFill: "hybrid" },
+  });
+  assert.equal(estimateRuntimeMs([inputConfigCommand(65, 45, 1800), colorCommand(3), fillCommand(), endCommand()], profile), 6415);
+  for (const [width, height, start, buttonPressDuration, inputDelay] of [[20, 28, 114, 18, 18], [55, 78, 89, 24, 21]] as const) {
+    const map: PixelMap = Array.from({ length: height }, (_, y) => Array.from({ length: width }, (_, x) => ({
+      x: x + start, y: y + start, colorIndex: 0, colorHex: "#000000", alpha: 255,
+    })));
+    const plan = generateScanlinePlan(map, { ...profile, buttonPressDuration, inputDelay });
+    assert.equal(plan.plannerStats.fillCount, 0);
+    assert.ok(plan.plannerStats.totalPaintSteps > 0);
+  }
+});
+
+test("seed clearance includes diagonal neighbors even for a four-connected fill", () => {
+  const stripe = [];
+  for (let y = 2; y < 30; y++) {
+    for (let x = y - 2; x <= y + 2; x++) stripe.push(y * 32 + x);
+  }
+  assert.equal(poleOfInaccessibility(Int32Array.from(stripe), 32, 32).clearance, 2);
 });
 
 test("real-Switch brush picker memory and vertical-first safety avoid (0,5) 27px round hover", () => {

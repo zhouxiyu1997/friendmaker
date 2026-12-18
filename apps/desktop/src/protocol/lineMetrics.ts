@@ -43,10 +43,7 @@ export function getLineCommandMetrics(
   const normalizedStride =
     Number.isFinite(stride) && stride > 0 ? Math.max(1, Math.trunc(stride)) : 1;
 
-  // Firmware v2 executes all square-brush stride lines with continuous held-A
-  // stepping: initial A press + `steps` cycles of (A|dir) + (A), then release.
-  // This eliminates the old +hopCount standalone-A penalty while keeping logical
-  // tile drawCount accurate for stride-aligned lines.
+  // Explicit stride preserves v1's discrete stamps. Plain L uses continuous held-A.
   if (normalizedStride > 1 && steps > 0 && steps % normalizedStride === 0) {
     const hopCount = steps / normalizedStride;
 
@@ -54,9 +51,9 @@ export function getLineCommandMetrics(
       steps,
       stride: normalizedStride,
       hopCount,
-      actionCount: steps + 1,
+      actionCount: steps + 1 + hopCount,
       drawCount: 1 + hopCount,
-      usesDiscreteStride: false,
+      usesDiscreteStride: true,
     };
   }
 

@@ -20,6 +20,10 @@ const BASIC_COLOR_GRID_COLS = 12;
 const BASIC_COLOR_TAB_SETTLE_MS = 140;
 const BASIC_COLOR_INITIAL_SLOT_ROWS = [6, 0, 3, 3, 3, 3, 3, 3, 3] as const;
 const BASIC_COLOR_INITIAL_SLOT_COLS = [0, 0, 10, 9, 8, 6, 5, 2, 1] as const;
+// V2 holds the selector down once and uses shorter menu settles (see firmware config.h).
+const FAST_MENU_OPEN_SETTLE_MS = 160;
+const FAST_TAB_SETTLE_MS = 120;
+const FAST_HUE_RESET_SETTLE_MS = 250;
 const PALETTE_CONFIG_TIMEOUT_MARGIN_MS = 5_000;
 
 interface HsvColor {
@@ -161,12 +165,12 @@ export function estimatePaletteSlotSelectionDurationMs(
   const menuPressMs = resolveMenuPressMs(timing);
   const fast = usesFastPalette(timing, options);
   const resetToBottomMs = fast
-    ? COLOR_PALETTE_FAST_RESET_HOLD_MS + (timing?.menuInputDelayMs ?? 45)
+    ? COLOR_PALETTE_FAST_RESET_HOLD_MS + (timing?.menuInputDelayMs ?? COLOR_PALETTE_MENU_INPUT_DELAY_MS)
     : COLOR_PALETTE_RESET_TO_BOTTOM_STEPS * menuPressMs;
 
   return (
     menuPressMs +
-    COLOR_PALETTE_MENU_OPEN_SETTLE_MS +
+    (fast ? FAST_MENU_OPEN_SETTLE_MS : COLOR_PALETTE_MENU_OPEN_SETTLE_MS) +
     resetToBottomMs +
     (COLOR_PALETTE_SLOT_COUNT - 1 - normalizedSlot) * menuPressMs
   );
@@ -212,8 +216,7 @@ export function estimatePaletteConfigDurationMs(
   // (3000ms >= 2500ms) and grayscale (S=0) skips ZL/ZR completely.
   const editorResetMs = fast
     ? (COLOR_PALETTE_EDITOR_RESET_UP_HOLD_MS + timing.inputDelayMs) +
-      (COLOR_PALETTE_EDITOR_RESET_LEFT_HOLD_MS + timing.inputDelayMs) +
-      (isGrayscale ? 0 : COLOR_PALETTE_EDITOR_HUE_RESET_SETTLE_MS)
+      COLOR_PALETTE_EDITOR_RESET_LEFT_HOLD_MS + (isGrayscale ? timing.inputDelayMs : FAST_HUE_RESET_SETTLE_MS)
     : (COLOR_PALETTE_EDITOR_RESET_UP_HOLD_MS + timing.inputDelayMs) +
       (COLOR_PALETTE_EDITOR_RESET_LEFT_HOLD_MS + timing.inputDelayMs) +
       (COLOR_PALETTE_EDITOR_HUE_RESET_HOLD_MS + timing.inputDelayMs) +
@@ -222,9 +225,9 @@ export function estimatePaletteConfigDurationMs(
   return (
     estimatePaletteSlotSelectionDurationMs(normalizedSlot, timing, options) +
     menuPressMs +
-    COLOR_PALETTE_EDITOR_OPEN_SETTLE_MS +
+    (fast ? FAST_MENU_OPEN_SETTLE_MS : COLOR_PALETTE_EDITOR_OPEN_SETTLE_MS) +
     menuPressMs +
-    BASIC_COLOR_TAB_SETTLE_MS +
+    (fast ? FAST_TAB_SETTLE_MS : BASIC_COLOR_TAB_SETTLE_MS) +
     editorResetMs +
     hueSteps * generalPressMs +
     (saturationSteps > 0
@@ -245,6 +248,7 @@ export function estimateBasicPaletteConfigDurationMs(
   options: PaletteTimingOptions = {},
 ): number {
   const normalizedSlot = clampPaletteSlotIndex(slotIndex);
+  const fast = usesFastPalette(timing, options);
   const normalizedTargetRow = clampBasicColorRow(targetRow);
   const normalizedTargetCol = clampBasicColorCol(targetCol);
   const menuPressMs = resolveMenuPressMs(timing);
@@ -258,9 +262,9 @@ export function estimateBasicPaletteConfigDurationMs(
   return (
     estimatePaletteSlotSelectionDurationMs(normalizedSlot, timing, options) +
     menuPressMs +
-    COLOR_PALETTE_EDITOR_OPEN_SETTLE_MS +
+    (fast ? FAST_MENU_OPEN_SETTLE_MS : COLOR_PALETTE_EDITOR_OPEN_SETTLE_MS) +
     menuPressMs +
-    BASIC_COLOR_TAB_SETTLE_MS +
+    (fast ? FAST_TAB_SETTLE_MS : BASIC_COLOR_TAB_SETTLE_MS) +
     (gridMoveSteps + 1) * menuPressMs +
     timing.inputDelayMs +
     timeoutMargin(options)

@@ -1,7 +1,7 @@
 import {
   DEFAULT_PALETTE_SLOT_CELLS,
   findDefaultSlotForOfficialIndex,
-  findNearestOfficialPaletteCell,
+  OFFICIAL_PALETTE,
   officialPaletteCellFromIndex,
 } from "../config/officialPalette.js";
 import {
@@ -35,10 +35,6 @@ export interface FastPaletteSchedule {
   entries: ScheduledColorEntry[];
 }
 
-// Perceptual Oklab threshold (~Delta-E 1.2) below which a custom palette color
-// is visually indistinguishable from a built-in 7x12 official swatch and can use
-// fast `BC` (~1.8s) instead of slow HSV `PC` (~6-35s).
-const CUSTOM_TO_OFFICIAL_OKLAB_THRESHOLD = 0.012;
 const DYNAMIC_BC_SLOT = 8;
 const DYNAMIC_PC_SLOT = 7;
 
@@ -148,18 +144,11 @@ export function buildFastPaletteSchedule(
       officialCell = { row: cell.row, col: cell.col, index: cell.index };
       defaultSlot = findDefaultSlotForOfficialIndex(cell.index);
     } else {
-      // Custom palette mode: check exact/near-exact match against built-in 84 official colors!
-      const nearestOfficial = findNearestOfficialPaletteCell(
-        normalizedHex,
-        CUSTOM_TO_OFFICIAL_OKLAB_THRESHOLD,
-      );
-      if (nearestOfficial) {
-        officialCell = {
-          row: nearestOfficial.row,
-          col: nearestOfficial.col,
-          index: nearestOfficial.index,
-        };
-        defaultSlot = findDefaultSlotForOfficialIndex(nearestOfficial.index);
+      // Only reuse an identical swatch. Nearby custom colors must match the preview.
+      const index = OFFICIAL_PALETTE.findIndex((hex) => hex === normalizedHex);
+      if (index >= 0) {
+        officialCell = officialPaletteCellFromIndex(index);
+        defaultSlot = findDefaultSlotForOfficialIndex(index);
       }
     }
 

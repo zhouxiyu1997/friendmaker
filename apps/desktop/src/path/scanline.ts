@@ -1015,7 +1015,8 @@ function buildProfileTiming(profile: DrawingProfile): InputTiming {
     buttonPressMs: profile.buttonPressDuration,
     inputDelayMs: profile.inputDelay,
     homeMs: profile.homeDuration,
-    ...(fastPalette ? { menuPressMs: 40, menuInputDelayMs: 45, fastPalette: true } : {}),
+    // CFG INPUT changes general controls only. Menu timing stays at firmware defaults until T.
+    fastPalette,
   };
 }
 
@@ -1624,7 +1625,17 @@ export function generateScanlinePlan(
       profile.turbo.continuousHoldMove ||
       (profile.turbo.contourFill !== undefined && profile.turbo.contourFill !== "off"))
   ) {
-    return generateTurboPlan(pixelMap, profile, recenterStrategy, options);
+    const plan = generateTurboPlan(pixelMap, profile, recenterStrategy, options);
+    if (!plan.plannerStats.fillCount) return plan;
+    // A cheaper layer can move the next layer's starting point or add brush changes.
+    // Compare complete plans only if a fill was actually selected.
+    const brushes = generateTurboPlan(pixelMap, {
+      ...profile,
+      turbo: { ...profile.turbo, contourFill: "off" },
+    }, recenterStrategy, options);
+    return estimateRuntimeMs(plan.commands, profile) < estimateRuntimeMs(brushes.commands, profile)
+      ? plan
+      : brushes;
   }
 
   const commands: DrawCommand[] = [];
@@ -1874,12 +1885,7 @@ export function generateScanlineCommands(
 
 export function estimateRuntimeMs(commands: DrawCommand[], profile: DrawingProfile): number {
   const fastPalette = Boolean(profile.turbo?.fastPalette);
-  let timing: InputTiming = {
-    buttonPressMs: profile.buttonPressDuration,
-    inputDelayMs: profile.inputDelay,
-    homeMs: profile.homeDuration,
-    ...(fastPalette ? { menuPressMs: 40, menuInputDelayMs: 45, fastPalette: true } : {}),
-  };
+  let timing = buildProfileTiming(profile);
   const basicPaletteState = createBasicPaletteTimingState();
 
   return commands.reduce((total, command) => {
@@ -1973,13 +1979,13 @@ export function estimateRuntimeMs(commands: DrawCommand[], profile: DrawingProfi
       }
       case "basicPaletteReset":
         resetBasicPaletteTimingState(basicPaletteState);
-        return total + timing.inputDelayMs;
+        return total;
       case "wait":
         return total + command.ms;
       case "pause":
       case "resume":
       case "end":
-        return total + timing.inputDelayMs;
+        return total;
       default:
         return total;
     }

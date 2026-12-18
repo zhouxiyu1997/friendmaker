@@ -181,10 +181,7 @@ test("square large brushes emit stride-aware line runs for contiguous rows", () 
 
   assert.ok(serialized.includes("L 6 0 3"));
   assert.ok(strideLine && strideLine.type === "line");
-  // Continuous held-A stepping eliminates the old +hopCount standalone-A penalty:
-  // 7 actions (770ms) instead of the discrete 9-action sequence (990ms).
-  assert.equal(estimateRuntimeMs([strideLine], profile), 7 * (profile.buttonPressDuration + profile.inputDelay));
-  assert.ok(estimateRuntimeMs([strideLine], profile) < estimateRuntimeMs(equivalentDiscreteSequence, profile));
+  assert.equal(estimateRuntimeMs([strideLine], profile), estimateRuntimeMs(equivalentDiscreteSequence, profile));
 });
 
 test("time-saving recenter strategy inserts recenter macro before costly hops", () => {

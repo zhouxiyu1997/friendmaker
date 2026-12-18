@@ -1,5 +1,5 @@
 import type { DrawCommand } from "./commands.js";
-import { DEFAULT_FILL_TIMING } from "./timing.js";
+import { DEFAULT_FILL_TIMING, parseFillCommand } from "./timing.js";
 
 export function serializeCommand(command: DrawCommand): string {
   switch (command.type) {
@@ -43,7 +43,9 @@ export function serializeCommand(command: DrawCommand): string {
       ) {
         return "FILL";
       }
-      return `FILL ${switchSettleMs} ${fillSettleMs} ${returnSettleMs} ${useSubmenu ? 1 : 0}`;
+      const line = `FILL ${switchSettleMs} ${fillSettleMs} ${returnSettleMs} ${useSubmenu ? 1 : 0}`;
+      if (!parseFillCommand(line)) throw new Error(`无效的油漆桶参数 ${line}`);
+      return line;
     }
     case "press":
       return `BTN ${command.button}`;

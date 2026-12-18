@@ -306,6 +306,21 @@ test("fast palette eliminates redundant C commands, reuses preloaded default slo
   assert.equal(serialized.includes("C 3"), true, "expected C 3 to reuse preloaded default red slot");
 });
 
+test("opaque white on transparency and custom colors one RGB step apart retain their coverage and color", () => {
+  const profile = makeTurboProfile({ canvasWidth: 32, canvasHeight: 32, brushSize: 1, colorMode: "palette" });
+  const pixels: PixelMap = [[
+    { x: 0, y: 0, alpha: 0, colorIndex: -1, colorHex: "#ffffff" },
+    { x: 1, y: 0, alpha: 255, colorIndex: 0, colorHex: "#ffffff" },
+    { x: 2, y: 0, alpha: 255, colorIndex: 1, colorHex: "#d42700" },
+    { x: 3, y: 0, alpha: 255, colorIndex: 2, colorHex: "#d52700" },
+  ]];
+  const plan = generateScanlinePlan(pixels, profile);
+  assert.equal(plan.plannerStats.skippedWhitePixels, 0);
+  assert.ok(plan.commands.some((c) => c.type === "paletteConfig" && c.colorHex === "#d52700"));
+  const raster = rasterizeCommandsToCanvas(plan.commands, profile);
+  assert.deepEqual(raster.pixels.slice(0, 4), [null, "#ffffff", "#d42700", "#d52700"]);
+});
+
 test("skipWhiteBackground is disabled automatically when a drawingMask template is active", async () => {
   const whiteSquare = await sharp({
     create: { width: 16, height: 16, channels: 4, background: { r: 255, g: 255, b: 255, alpha: 255 } },
@@ -412,13 +427,13 @@ function serializePrefixToCommands(brushSize: DrawingProfile["brushSize"], dx: n
   return cmds;
 }
 
-test("protocol v2 command serialization, continuous held-A stride metrics, diagonal/hold moves, and T timing", () => {
-  // Continuous held-A L eliminates +hopCount stride penalty
+test("protocol v2 command serialization, explicit stride and continuous line metrics, diagonal/hold moves, and T timing", () => {
+  assert.equal(getLineCommandMetrics(6, 0).actionCount, 7);
   const m3 = getLineCommandMetrics(6, 0, 3);
   assert.equal(m3.steps, 6);
-  assert.equal(m3.actionCount, 7);
+  assert.equal(m3.actionCount, 9);
   assert.equal(m3.drawCount, 3);
-  assert.equal(m3.usesDiscreteStride, false);
+  assert.equal(m3.usesDiscreteStride, true);
 
   // POLY serialization and parsing
   const poly = polyCommand([
@@ -464,10 +479,10 @@ test("protocol v2 command serialization, continuous held-A stride metrics, diago
   assert.equal(discreteMs, 40 * 45);
   assert.equal(diagMs, 20 * 45);
 
-  // Line stride runtime matches non-stride actionCount
+  // Each of the two extra stamps costs one press/delay cycle.
   assert.equal(
     estimateRuntimeMs([lineCommand(6, 0, 3)], prof),
-    estimateRuntimeMs([lineCommand(6, 0, 1)], prof),
+    estimateRuntimeMs([lineCommand(6, 0, 1)], prof) + 2 * 45,
   );
 });
 

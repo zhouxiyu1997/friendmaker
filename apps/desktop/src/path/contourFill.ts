@@ -308,11 +308,17 @@ export function poleOfInaccessibility(
     const idx = pocketPixels[i]!;
     const x = idx % width;
     const y = (idx / width) | 0;
-    const touchesOutside =
-      (x > 0 && inPocket[idx - 1] === 0) ||
-      (x + 1 < width && inPocket[idx + 1] === 0) ||
-      (y > 0 && inPocket[idx - width] === 0) ||
-      (y + 1 < height && inPocket[idx + width] === 0);
+    // Measure Chebyshev clearance to any other color, including diagonal neighbors.
+    // Canvas edges count as walls and have no pixels beyond them.
+    let touchesOutside = false;
+    for (let yy = Math.max(0, y - 1); yy <= Math.min(height - 1, y + 1) && !touchesOutside; yy++) {
+      for (let xx = Math.max(0, x - 1); xx <= Math.min(width - 1, x + 1); xx++) {
+        if (!inPocket[yy * width + xx]) {
+          touchesOutside = true;
+          break;
+        }
+      }
+    }
     if (touchesOutside) {
       dist[idx] = 1;
       queue[tail++] = idx;
@@ -339,22 +345,14 @@ export function poleOfInaccessibility(
     }
     const x = idx % width;
     const y = (idx / width) | 0;
-    const nextD = d + 1;
-    if (x + 1 < width && inPocket[idx + 1] === 1 && dist[idx + 1]! < 0) {
-      dist[idx + 1] = nextD;
-      queue[tail++] = idx + 1;
-    }
-    if (x - 1 >= 0 && inPocket[idx - 1] === 1 && dist[idx - 1]! < 0) {
-      dist[idx - 1] = nextD;
-      queue[tail++] = idx - 1;
-    }
-    if (y + 1 < height && inPocket[idx + width] === 1 && dist[idx + width]! < 0) {
-      dist[idx + width] = nextD;
-      queue[tail++] = idx + width;
-    }
-    if (y - 1 >= 0 && inPocket[idx - width] === 1 && dist[idx - width]! < 0) {
-      dist[idx - width] = nextD;
-      queue[tail++] = idx - width;
+    for (let yy = Math.max(0, y - 1); yy <= Math.min(height - 1, y + 1); yy++) {
+      for (let xx = Math.max(0, x - 1); xx <= Math.min(width - 1, x + 1); xx++) {
+        const neighbor = yy * width + xx;
+        if (inPocket[neighbor] && dist[neighbor]! < 0) {
+          dist[neighbor] = d + 1;
+          queue[tail++] = neighbor;
+        }
+      }
     }
   }
 
