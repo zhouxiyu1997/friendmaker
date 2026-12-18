@@ -146,137 +146,50 @@ test("esp32 wireless firmware keeps a 2MB-compatible upload header for generic b
   );
 });
 
-test("controller firmware keeps bluetooth identity stable while scoping Switch-specific behavior", async () => {
+test("controller firmware keeps deterministic BT identity, SDP PnP ID, NVS peer persistence, and single-owner HID engine", async () => {
   const firmwareSource = await readFile(
     new URL("../../../firmware/esp32/src/classic_bt_controller_transport.cpp", import.meta.url),
     "utf8",
   );
 
+  assert.match(firmwareSource, /deriveDeterministicBaseMac/u);
+  assert.match(firmwareSource, /BTA_DmSetLocalDiRecord/u);
+  assert.match(firmwareSource, /nvs_get_blob\(handle,\s*"peer_addr"/u);
+  assert.match(firmwareSource, /nvs_set_blob\(handle,\s*"peer_addr"/u);
+  assert.match(firmwareSource, /esp_bt_sleep_disable\(\)/u);
+  assert.match(firmwareSource, /esp_bt_gap_set_qos\(param->open\.bd_addr,\s*kGapQosTPollSlots\)/u);
+  assert.match(firmwareSource, /void ClassicBtControllerTransport::hidEngineLoop\(\)/u);
+  assert.match(firmwareSource, /bool ClassicBtControllerTransport::setHeldState\(/u);
   assert.match(
     firmwareSource,
-    /deriveDeterministicBaseMac[\s\S]*source=%s/u,
-  );
-  assert.match(
-    firmwareSource,
-    /shouldReconnectLastPeer =[\s\S]*reconnectLastPeer && hasPeerAddress_ && hasReconnectablePeer_[\s\S]*reconnectLastPeerOnRegister_ = shouldReconnectLastPeer/u,
-  );
-  assert.match(
-    firmwareSource,
-    /reconnectLastPeerOnRegister_ && hasPeerAddress_[\s\S]*attemptVirtualCablePlug\(lastPeerAddress_, "register-app-last-peer"\)/u,
-  );
-  assert.match(
-    firmwareSource,
-    /markControllerPaired\(\)[\s\S]*hasReconnectablePeer_ = hasPeerAddress_/u,
-  );
-  assert.match(
-    firmwareSource,
-    /beginExplicitInput\(bool waitForDrain\)[\s\S]*WARN bt explicit_input blocked connected=%s paired=%s ready=%s[\s\S]*inputReportSendEventCount_ < inputReportSubmitCount_[\s\S]*if \(waitForDrain\) \{[\s\S]*kExplicitInputDrainBudgetMs[\s\S]*inputReportSubmitCount_ = inputReportSendEventCount_/u,
-  );
-  assert.match(
-    firmwareSource,
-    /repeatCurrentInputReport\([\s\S]*bool waitForSendEvent[\s\S]*sendCurrentInputReport\(logFailure, waitForSendEvent\)/u,
-  );
-  assert.match(
-    firmwareSource,
-    /#if defined\(SWITCH_LITE\)[\s\S]*kBluetoothTimingProfile = "switch-lite"[\s\S]*kHidCongestionRetryBudgetMs = 300[\s\S]*kWaitForExplicitInputDrain = true/u,
-  );
-  assert.match(
-    firmwareSource,
-    /#elif defined\(SWITCH_2\)[\s\S]*kBluetoothTimingProfile = "switch2"[\s\S]*kHidCongestionRetryBudgetMs = 800[\s\S]*kHidCongestionRetryDelayMs = 120[\s\S]*kPostOpenReportQuietMs = 1000[\s\S]*kModeChangeReportQuietMs = 300[\s\S]*kExplicitInputRepeatIntervalMs = 40[\s\S]*kAttemptVirtualCableOnAuthComplete = true[\s\S]*kIdlePrePairingReportIntervalMs = 60[\s\S]*kIdleConnectedReportIntervalMs = 30/u,
-  );
-  assert.match(
-    firmwareSource,
-    /#else[\s\S]*kBluetoothTimingProfile = "switch"[\s\S]*kHidCongestionRetryBudgetMs = HID_REPEAT_INTERVAL_MS \* 4[\s\S]*kWaitForExplicitInputDrain = false[\s\S]*kAttemptVirtualCableOnAuthComplete = false/u,
-  );
-  assert.match(
-    firmwareSource,
-    /if \(kDisableBluetoothModemSleep\) \{[\s\S]*esp_bt_sleep_disable\(\)/u,
-  );
-  assert.match(
-    firmwareSource,
-    /output\.print\("INFO bt_timing_profile="\)[\s\S]*output\.println\(kBluetoothTimingProfile\)/u,
-  );
-  assert.match(
-    firmwareSource,
-    /sendTaskTrampoline[\s\S]*if \(kSendTaskStartupDelayMs > 0\)[\s\S]*!transport->explicitInputActive_ && !transport->shouldDelayInputReports\(\)[\s\S]*if \(kUseFixedSendInterval\) \{[\s\S]*kFixedSendTaskIntervalMs[\s\S]*transport->idleSendIntervalMs\(\)/u,
-  );
-  assert.match(
-    firmwareSource,
-    /ESP_HIDD_OPEN_EVT[\s\S]*kPostOpenReportQuietMs > 0[\s\S]*inputReportsQuietUntilMs_ = millis\(\) \+ kPostOpenReportQuietMs[\s\S]*if \(!shouldDelayInputReports\(\)\) \{[\s\S]*sendCurrentInputReport\(false\)/u,
-  );
-  assert.match(
-    firmwareSource,
-    /ESP_BT_GAP_MODE_CHG_EVT[\s\S]*param->mode_chg\.mode != ESP_BT_PM_MD_ACTIVE[\s\S]*inputReportsQuietUntilMs_ = millis\(\) \+ kModeChangeReportQuietMs/u,
-  );
-  assert.match(
-    firmwareSource,
-    /repeatCurrentInputReport[\s\S]*delay\(kHidCongestionRetryDelayMs\)[\s\S]*delay\(remaining < kExplicitInputRepeatIntervalMs \? remaining : kExplicitInputRepeatIntervalMs\)/u,
-  );
-  assert.match(
-    firmwareSource,
-    /repeatCurrentInputReport[\s\S]*uint32_t firstAcceptedAt = 0[\s\S]*if \(firstAcceptedAt == 0\) \{[\s\S]*firstAcceptedAt = millis\(\)[\s\S]*const uint32_t elapsed = millis\(\) - firstAcceptedAt/u,
-  );
-  assert.match(
-    firmwareSource,
-    /repeatCurrentInputReport[\s\S]*while \(shouldDelayInputReports\(\)\) \{[\s\S]*delay\(1\);[\s\S]*sendCurrentInputReport\(logFailure, waitForSendEvent\)/u,
-  );
-  assert.match(
-    firmwareSource,
-    /if \(data\[9\] == 3\) \{[\s\S]*sendSubcommandReply\(0x21, kReply03, sizeof\(kReply03\), "reply03"\);[\s\S]*if \(kMarkPairedOnSubcommand03\) \{[\s\S]*markControllerPaired\(\);[\s\S]*\}/u,
-  );
-  assert.match(
-    firmwareSource,
-    /const bool shouldLogSendReportWarning =[\s\S]*!kSuppressRoutineCongestionWarnings \|\| !isRoutineCongestion[\s\S]*if \(shouldLogSendReportWarning\)/u,
-  );
-  assert.match(
-    firmwareSource,
-    /if \(kAttemptVirtualCableOnAuthComplete\) \{[\s\S]*attemptVirtualCablePlug\(param->auth_cmpl\.bda, "auth-complete"\);/u,
-  );
-  assert.doesNotMatch(
-    firmwareSource,
-    /else if \(hasPeerAddress_\)[\s\S]*attemptVirtualCablePlug\(lastPeerAddress_, "register-app-last-peer"\)/u,
+    /Fast bond-preserving reconnect path: disconnect HID WITHOUT vc_unplug/u,
   );
 });
 
-test("controller firmware logs HID input reports around stick and button commands", async () => {
+test("controller firmware routes button and stick inputs through single-owner setHeldState with opt-in debug logging", async () => {
   const classicTransportSource = await readFile(
     new URL("../../../firmware/esp32/src/classic_bt_controller_transport.cpp", import.meta.url),
     "utf8",
   );
 
+  assert.match(classicTransportSource, /void ClassicBtControllerTransport::logInputReportIfEnabled\(/u);
   assert.match(
     classicTransportSource,
-    /INFO input_report command=%s phase=%s buttonsRight=0x%02X buttonsShared=0x%02X buttonsLeft=0x%02X leftStickX=%u leftStickY=%u rightStickX=%u rightStickY=%u/u,
+    /logInputReportIfEnabled\("button", "press"[\s\S]*setHeldState\(buttonsMask, 0, 0, holdMs, false\)[\s\S]*logInputReportIfEnabled\("button", "release"/u,
   );
   assert.match(
     classicTransportSource,
-    /pressButtons\([\s\S]*setButtonBits\(buttonsMask\);[\s\S]*updateInputReport\(\);[\s\S]*logInputReport\("button", "press"\)[\s\S]*clearInputs\(\);[\s\S]*logInputReport\("button", "release"\)/u,
+    /logInputReportIfEnabled\("button-reliable", "press"[\s\S]*setHeldState\(buttonsMask, 0, 0, holdMs, true\)[\s\S]*logInputReportIfEnabled\("button-reliable", "release"/u,
   );
   assert.match(
     classicTransportSource,
-    /pressButtonsReliable\([\s\S]*logInputReport\("button-reliable", "press"\)[\s\S]*clearInputs\(\);[\s\S]*logInputReport\("button-reliable", "release"\)/u,
-  );
-  assert.match(
-    classicTransportSource,
-    /moveDirection\([\s\S]*buttonsRight_ = 0;[\s\S]*buttonsShared_ = 0;[\s\S]*buttonsLeft_ = 0;[\s\S]*setLeftStickFromVector\(x, y\);[\s\S]*updateInputReport\(\);[\s\S]*logInputReport\("stick", "press"\)[\s\S]*clearInputs\(\);[\s\S]*logInputReport\("stick", "release"\)/u,
-  );
-  assert.match(
-    classicTransportSource,
-    /ControllerButton::LStick[\s\S]*buttonsShared_ \|= 1u << 3/u,
+    /logInputReportIfEnabled\("stick", "press"[\s\S]*setHeldState\(0, sx, sy, holdMs, false\)[\s\S]*logInputReportIfEnabled\("stick", "release"/u,
   );
 });
 
-test("controller firmware routes palette menu navigation through reliable input", async () => {
+test("controller firmware uses reliable palette navigation and continuous held-A drawing primitives", async () => {
   const controllerSource = await readFile(
     new URL("../../../firmware/esp32/src/controller.cpp", import.meta.url),
-    "utf8",
-  );
-  const transportHeaderSource = await readFile(
-    new URL("../../../firmware/esp32/src/controller_transport.h", import.meta.url),
-    "utf8",
-  );
-  const classicTransportSource = await readFile(
-    new URL("../../../firmware/esp32/src/classic_bt_controller_transport.cpp", import.meta.url),
     "utf8",
   );
   const configSource = await readFile(
@@ -292,32 +205,13 @@ test("controller firmware routes palette menu navigation through reliable input"
 
   assert.match(configSource, /COLOR_PALETTE_MENU_INPUT_DELAY_MS = 150/u);
   assert.match(senderSource, /from "\.\.\/protocol\/paletteTiming\.js"/u);
-  assert.doesNotMatch(paletteBody, /coarseValueSteps/u);
-  assert.doesNotMatch(paletteBody, /moveDirection\(\s*0,\s*1,/u);
+  assert.match(controllerSource, /bool SwitchController::openPaletteSlot\(int slotIndex\)/u);
+  assert.match(paletteBody, /openPaletteSlot\(slotIndex\)/u);
   assert.match(
     paletteBody,
     /for \(uint16_t step = 0; step < valueDropSteps; step \+= 1\)[\s\S]*ControllerButton::DpadDown/u,
   );
-  assert.match(
-    transportHeaderSource,
-    /virtual bool pressButtonsReliable[\s\S]*return pressButtons\(buttonsMask, holdMs, settleMs\);[\s\S]*pressButtonReliable/u,
-  );
-  assert.match(
-    classicTransportSource,
-    /pressButtonsReliable[\s\S]*beginExplicitInput\(true\)[\s\S]*repeatCurrentInputReport\([\s\S]*true,\s*kReliableInputCongestionRetryBudgetMs/u,
-  );
-  assert.match(
-    classicTransportSource,
-    /pressButtons\([\s\S]*beginExplicitInput\(kWaitForExplicitInputDrain\)[\s\S]*repeatCurrentInputReport\([\s\S]*kWaitForExplicitInputSendEvent,\s*kHidCongestionRetryBudgetMs/u,
-  );
-  assert.match(
-    controllerSource,
-    /pressPaletteMenuButton[\s\S]*transport\.pressButtonReliable[\s\S]*COLOR_PALETTE_MENU_INPUT_DELAY_MS/u,
-  );
-  assert.match(
-    controllerSource,
-    /moveCursor[\s\S]*transport_\.pressButton\(horizontalButton, buttonPressMs_, inputDelayMs_\)/u,
-  );
+  assert.match(controllerSource, /transport_\.setHeldState\(comboMask, 0, 0, buttonPressMs_\)/u);
 });
 
 test("controller firmware logs and auto-accepts bluetooth pairing prompts", async () => {
@@ -404,10 +298,14 @@ test("controller firmware can clear the stored bluetooth peer", async () => {
     new URL("../../../firmware/esp32/src/protocol.cpp", import.meta.url),
     "utf8",
   );
+  const parserSource = await readFile(
+    new URL("../../../firmware/esp32/src/protocol_parser.cpp", import.meta.url),
+    "utf8",
+  );
 
   assert.match(
     firmwareSource,
-    /clearStoredPeer\(\)[\s\S]*clearBondedPeerDevices\(\)[\s\S]*clearPersistedPeerAddress\(\)[\s\S]*hasPeerAddress_ = false/u,
+    /clearStoredPeer\(\)[\s\S]*clearBondedPeerDevices\(\)[\s\S]*clearPersistedPeerAddress\(\)/u,
   );
   assert.match(
     firmwareSource,
@@ -418,7 +316,11 @@ test("controller firmware can clear the stored bluetooth peer", async () => {
     /clearPersistedPeerAddress\(\)[\s\S]*nvs_erase_key\(handle, "peer_addr"\)/u,
   );
   assert.match(
+    parserSource,
+    /tok\[1\]\.equals\("CLEAR-PEER"\)[\s\S]*CommandKind::BtClearPeer/u,
+  );
+  assert.match(
     protocolSource,
-    /line == "BT CLEAR-PEER"[\s\S]*controller\.clearBluetoothPeer\(\)[\s\S]*INFO action=bt-clear-peer/u,
+    /case CommandKind::BtClearPeer:[\s\S]*controller\.clearBluetoothPeer\(\)[\s\S]*INFO action=bt-clear-peer/u,
   );
 });

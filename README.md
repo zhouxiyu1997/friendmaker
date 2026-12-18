@@ -175,6 +175,10 @@ pio run -e esp32dev_wireless_switch_lite -t upload
 
 ### 当前能力边界
 
+- 使用油漆桶时，请从空白白色画布开始，选中画笔并让光标居中。选择 1 号方笔可尝试填充。背景预填充还要求彩色图完整覆盖 256 × 256 画布且没有模板。旧画布或不确定轮廓是否闭合时，请关闭油漆桶后重新生成。
+- 只有 USB 热重连能确认同一设备、同一会话及已执行进度时才自动继续。蓝牙断开或设备重启后，请先检查是否停笔、轮廓是否完整、工具是否仍是油漆桶。保存并重新进入绘图页，确认光标居中、笔刷菜单和色盘复位后再续画。
+- 连接旧版 v1 固件时，桌面端会把横竖折线拆成直线执行。遇到无法执行的斜向折线或 `FILL` 时，桌面端会在开画前提示升级固件或重新生成。
+
 - 当前绘图与恢复流程都只支持“重新进入绘图页后，从画布中心继续”这一条起点假设
 - 当前不把主画布当成可以稳定“归左上角”的有边界平面
 - `官方色绘制` 依赖游戏默认的 `9` 个色盘槽位起始状态
@@ -335,6 +339,10 @@ If `pio` is not in `PATH`, use the full path instead:
 - [PRD](docs/en/PRD.md): product goals, scope, milestones, and acceptance criteria
 
 ### Current boundaries
+
+- Start bucket fills on a blank white canvas with the brush selected and the cursor centered. Use the size 1 square brush. Background pre-fill also requires a full-bleed 256 × 256 color image without a template. Disable bucket fill and regenerate if the canvas has existing marks or outlines may have gaps.
+- USB reconnection resumes automatically only after verifying device identity, session and progress. After a Bluetooth disconnect or reboot, check that drawing has stopped, inspect outlines and check whether the bucket is still selected. Save and re-enter the drawing page with the cursor centered and the brush picker and palette reset.
+- The desktop app converts axis-aligned polylines to lines on v1 firmware. It rejects unsupported diagonal polylines and `FILL` before drawing begins.
 
 - The drawing and recovery flow only supports one restart assumption: re-enter the drawing page and continue from the canvas center
 - The main canvas is not modeled as a plane that can reliably reset to the top-left corner

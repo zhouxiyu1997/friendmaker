@@ -100,6 +100,9 @@ const state = {
   activePage: "studio",
   imageDataUrl: null,
   imageSourceLabel: null,
+  planId: null,
+  commandCount: 0,
+  commandsTruncated: false,
   commands: [],
   ports: [],
   selectedPortPath: "",
@@ -109,8 +112,11 @@ const state = {
     portPath: null,
     baudRate: null,
     busy: false,
-    idleTimeoutMs: 15 * 60 * 1000,
+    idleTimeoutMs: 0,
     lastUsedAt: null,
+    protocolVersion: 1,
+    transportMetrics: null,
+    supervisorState: null,
   },
   firmwareSwitchModels: [],
   firmwareEnvironments: [],
@@ -172,6 +178,8 @@ const state = {
     imageOffsetYPercent: 0,
     previewGuideMode: "none",
     recenterStrategy: "off",
+    contourFill: "background",
+    brushPickerRemembersSelection: true,
     colorMode: "mono",
     colorCount: 32,
     colorCountByMode: {
@@ -181,6 +189,7 @@ const state = {
     removeBackground: false,
     usedColorIndexes: [],
     generatedPalette: [],
+    fillCount: 0,
     resumePlan: null,
     recoverySessions: [],
     officialPalette: {
@@ -204,6 +213,8 @@ const state = {
       imageOffsetXPercent: 0,
       imageOffsetYPercent: 0,
       recenterStrategy: "off",
+      contourFill: "background",
+      brushPickerRemembersSelection: true,
     },
     execution: {
       id: null,
@@ -355,6 +366,9 @@ const els = {
   offsetXInput: document.getElementById("offset-x-input"),
   offsetYRange: document.getElementById("offset-y-range"),
   offsetYInput: document.getElementById("offset-y-input"),
+  contourFillSelect: document.getElementById("contour-fill-select"),
+  contourFillHint: document.getElementById("contour-fill-hint"),
+  brushPickerMemoryCheckbox: document.getElementById("brush-picker-memory-checkbox"),
   recenterStrategyCheckbox: document.getElementById("recenter-strategy-checkbox"),
   studioPortSelect: document.getElementById("studio-port-select"),
   refreshPortsButton: document.getElementById("refresh-ports-button"),
@@ -487,10 +501,15 @@ const els = {
 };
 
 let studioExecutionPollTimer = null;
+let studioExecutionPollInFlight = false;
 let firmwareToolingPollTimer = null;
 let windowsSerialDriverPollTimer = null;
 const STUDIO_RESET_REVEAL_DELAY_MS = 4_000;
 let firmwareFlashPollTimer = null;
+let firmwareFlashPollInFlight = false;
+let appEventSource = null;
+let appEventSourceConnected = false;
+let appEventSourceReconnectTimer = null;
 let controllerStatusPollTimer = null;
 let controllerStatusPollDeadlineMs = 0;
 let controllerStatusPollInFlight = false;
@@ -617,6 +636,10 @@ function isRoundLargeBrushSelection(brushShape, brushSize) {
 
 function normalizeRecenterStrategy(value) {
   return value === "time-saving" ? "time-saving" : "off";
+}
+
+function normalizeContourFillMode(value) {
+  return value === "off" || value === "hybrid" ? value : "background";
 }
 
 function setStudioBrushSelection(brushShape, brushSize) {
@@ -1069,6 +1092,18 @@ els.recenterStrategyCheckbox.addEventListener("change", () => {
   scheduleStudioPreviewRefresh();
 });
 
+els.contourFillSelect?.addEventListener("change", () => {
+  state.studio.contourFill = normalizeContourFillMode(els.contourFillSelect.value);
+  syncStudioUi();
+  scheduleStudioPreviewRefresh();
+});
+
+els.brushPickerMemoryCheckbox?.addEventListener("change", () => {
+  state.studio.brushPickerRemembersSelection = els.brushPickerMemoryCheckbox.checked === true;
+  syncStudioUi();
+  scheduleStudioPreviewRefresh();
+});
+
 els.scaleInput.addEventListener("change", () => {
   setStudioImageScalePercent(els.scaleInput.value);
 });
@@ -1284,14 +1319,14 @@ els.stopExecutionButton.addEventListener("click", async () => {
 
 els.resetExecutionButton.addEventListener("click", async () => {
   const shouldReset = confirmUi(
-    "这会强制清除当前卡住的绘制状态，不会继续等待当前命令自然结束。只有在“正在中断绘制”长时间不消失时才建议使用。确定继续吗？",
+    "将请求设备清空队列并重置绘制状态。若设备断开，请先检查是否已停笔。继续吗？",
   );
 
   if (!shouldReset) {
     return;
   }
 
-  await sendStudioExecutionControl("reset", "强制清除卡住状态");
+  await sendStudioExecutionControl("reset", "重试停笔并重置");
 });
 
 els.recoverySessionList.addEventListener("click", async (event) => {
@@ -1557,6 +1592,9 @@ function buildStudioGeneratePayload() {
     inputDelay: state.sharedTiming.inputDelay,
     buttonPressDuration: state.sharedTiming.buttonPressDuration,
     recenterStrategy: normalizeRecenterStrategy(state.studio.recenterStrategy),
+    contourFill: normalizeContourFillMode(state.studio.contourFill),
+    brushPickerRemembersSelection: state.studio.brushPickerRemembersSelection !== false,
+    compact: true,
   };
 }
 
@@ -1581,7 +1619,18 @@ async function requestStudioGeneration() {
 }
 
 function applyGeneratedStudioPayload(payload) {
-  state.commands = payload.commands;
+  const previewCommands = Array.isArray(payload.commands)
+    ? payload.commands
+    : Array.isArray(payload.commandsPreview)
+      ? payload.commandsPreview
+      : [];
+  state.planId = typeof payload.planId === "string" ? payload.planId : null;
+  state.commandCount =
+    typeof payload.stats?.commandCount === "number"
+      ? payload.stats.commandCount
+      : previewCommands.length;
+  state.commandsTruncated = payload.commandsTruncated === true;
+  state.commands = previewCommands;
   state.studio.resumePlan = payload.resumePlan ?? null;
   state.studio.usedColorIndexes = Array.isArray(payload.stats.usedColorIndexes)
     ? payload.stats.usedColorIndexes
@@ -1611,6 +1660,15 @@ function applyGeneratedStudioPayload(payload) {
     imageOffsetYPercent:
       payload.profile.imageOffsetYPercent ?? state.studio.imageOffsetYPercent,
     recenterStrategy: normalizeRecenterStrategy(payload.profile.recenterStrategy),
+    contourFill: normalizeContourFillMode(
+      payload.profile.contourFill ?? payload.profile.turbo?.contourFill ?? state.studio.contourFill,
+    ),
+    brushPickerRemembersSelection:
+      typeof payload.profile.brushPickerRemembersSelection === "boolean"
+        ? payload.profile.brushPickerRemembersSelection
+        : typeof payload.profile.turbo?.brushPickerRemembersSelection === "boolean"
+          ? payload.profile.turbo.brushPickerRemembersSelection
+          : state.studio.brushPickerRemembersSelection,
   };
   state.studio.brushSize = payload.profile.brushSize ?? state.studio.brushSize;
   state.studio.brushShape = normalizeBrushShapeValue(payload.profile.brushShape);
@@ -1633,7 +1691,9 @@ function applyGeneratedStudioPayload(payload) {
   );
   state.studio.removeBackground = payload.profile.removeBackground === true;
 
-  els.commandsOutput.value = payload.commands.join("\n");
+  els.commandsOutput.value = state.commandsTruncated
+    ? `${state.commands.join("\n")}\n# ... 共 ${state.commandCount} 条命令（仅预览前 ${state.commands.length} 条；复制或下载会获取完整脚本）`
+    : state.commands.join("\n");
   els.previewImage.src = payload.previewDataUrl;
   els.previewImage.classList.add("visible");
   els.previewEmpty.classList.add("hidden");
@@ -1651,9 +1711,20 @@ function applyGeneratedStudioPayload(payload) {
     recenterStrategy === "time-saving" && payload.stats.pathStats
       ? ` · ${formatRecenterStats(payload.stats.pathStats)}`
       : "";
+  const fillCount = Number(payload.stats?.fillCount ?? payload.stats?.plannerStats?.fillCount ?? 0);
+  state.studio.fillCount = fillCount;
+  const backgroundPreFilled = Boolean(
+    payload.stats?.backgroundPreFilled ?? payload.stats?.plannerStats?.backgroundPreFilled,
+  );
+  const fillStatsLabel =
+    fillCount > 0
+      ? backgroundPreFilled
+        ? ` · 油漆桶 ${fillCount} 次（含背景预填充）`
+        : ` · 油漆桶 ${fillCount} 次`
+      : state.studio.profile.contourFill !== "off" ? " · 油漆桶 0 次" : "";
   els.statCommands.textContent = payload.stats.pathStats
-    ? `${payload.stats.commandCount} · L ${payload.stats.pathStats.lineRunCount}${recenterStatsLabel}`
-    : String(payload.stats.commandCount);
+    ? `${payload.stats.commandCount} · L ${payload.stats.pathStats.lineRunCount}${fillStatsLabel}${recenterStatsLabel}`
+    : `${payload.stats.commandCount}${fillStatsLabel}`;
   els.statRuntime.textContent = payload.stats.estimatedRuntimeLabel;
   void updatePreviewBounds(payload);
   renderOfficialPalettePreview();
@@ -1806,8 +1877,19 @@ async function refreshStudioPreview() {
   }
 }
 
+async function resolveFullPlanCommandsText() {
+  if (state.planId && state.commandsTruncated) {
+    const response = await fetch(`/api/plans/${encodeURIComponent(state.planId)}/commands`);
+    if (response.ok) {
+      return await response.text();
+    }
+  }
+
+  return `${state.commands.join("\n")}\n`;
+}
+
 async function executeStudioCommands({ logPrefix }) {
-  if (!state.commands.length) {
+  if (state.commandCount === 0 && !state.commands.length) {
     appendLog(els.studioLogOutput, "没有可执行的命令。");
     return false;
   }
@@ -1823,27 +1905,36 @@ async function executeStudioCommands({ logPrefix }) {
     return false;
   }
 
+  if (state.studio.fillCount > 0 && !confirmUi(
+    "本次会使用油漆桶。请确认是空白白色画布，画笔已选中且光标居中。旧内容或轮廓缺口会导致填色错误。不确定时请取消，关闭油漆桶后重新生成。现在开始绘制吗？",
+  )) {
+    return false;
+  }
+
   appendLog(els.studioLogOutput, logPrefix);
 
   setStudioBusy(true);
 
   try {
+    const startBody = {
+      target: "serial",
+      ...(state.planId
+        ? { planId: state.planId }
+        : { commands: state.commands, resumePlan: state.studio.resumePlan }),
+      sourceLabel: state.imageSourceLabel ?? "untitled-drawing",
+      profileSummary: {
+        ...getStudioExecutionProfileSummary(),
+      },
+      portPath: state.selectedPortPath,
+      baudRate: state.studio.profile.baudRate,
+      ackTimeoutMs: state.studio.profile.ackTimeoutMs,
+      retries: state.studio.profile.commandRetryCount,
+    };
+
     const response = await fetch("/api/execution/start", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        target: "serial",
-        commands: state.commands,
-        resumePlan: state.studio.resumePlan,
-        sourceLabel: state.imageSourceLabel ?? "untitled-drawing",
-        profileSummary: {
-          ...getStudioExecutionProfileSummary(),
-        },
-        portPath: state.selectedPortPath,
-        baudRate: state.studio.profile.baudRate,
-        ackTimeoutMs: state.studio.profile.ackTimeoutMs,
-        retries: state.studio.profile.commandRetryCount,
-      }),
+      body: JSON.stringify(startBody),
     });
     const payload = await response.json();
 
@@ -1869,20 +1960,22 @@ async function executeStudioCommands({ logPrefix }) {
 }
 
 els.copyButton.addEventListener("click", async () => {
-  if (!state.commands.length) {
+  if (state.commandCount === 0 && !state.commands.length) {
     return;
   }
 
-  await writeClipboardText(state.commands.join("\n"));
+  const text = await resolveFullPlanCommandsText();
+  await writeClipboardText(text.trimEnd());
   appendLog(els.studioLogOutput, "脚本已复制到剪贴板。");
 });
 
-els.downloadButton.addEventListener("click", () => {
-  if (!state.commands.length) {
+els.downloadButton.addEventListener("click", async () => {
+  if (state.commandCount === 0 && !state.commands.length) {
     return;
   }
 
-  const blob = new Blob([`${state.commands.join("\n")}\n`], {
+  const text = await resolveFullPlanCommandsText();
+  const blob = new Blob([text], {
     type: "text/plain;charset=utf-8",
   });
   const url = URL.createObjectURL(blob);
@@ -2113,6 +2206,11 @@ function pollFirmwareFlash() {
   }
 
   firmwareFlashPollTimer = window.setInterval(async () => {
+    if (appEventSourceConnected || firmwareFlashPollInFlight) {
+      return;
+    }
+
+    firmwareFlashPollInFlight = true;
     try {
       const response = await fetch("/api/firmware/flash/status");
       const payload = await response.json();
@@ -2136,6 +2234,7 @@ function pollFirmwareFlash() {
       setFirmwareBusy(false);
       appendLog(els.firmwareLogOutput, `读取刷入状态失败：${getErrorMessage(error)}`);
     } finally {
+      firmwareFlashPollInFlight = false;
       syncFirmwareUi();
     }
   }, 1_000);
@@ -2636,11 +2735,47 @@ function normalizePageName(pageName) {
   return VALID_PAGE_NAMES.has(normalizedPageName) ? normalizedPageName : "studio";
 }
 
+function formatTransportTelemetryBadge(session) {
+  const metrics = session?.transportMetrics;
+  if (!session?.connected || !metrics) {
+    return "";
+  }
+
+  const protoLabel = metrics.protocolVersion === 2 ? "v2" : "v1";
+  const baudLabel =
+    metrics.baudRate >= 1000
+      ? `${(metrics.baudRate / 1000).toFixed(metrics.baudRate % 1000 === 0 ? 0 : 1)}k`
+      : String(metrics.baudRate);
+  const parts = [`${protoLabel} ${baudLabel}`];
+  if (metrics.protocolVersion === 2) {
+    parts.push(`W${metrics.inFlightCount}/${metrics.windowSize}`);
+  }
+  if (typeof metrics.rttMs === "number") {
+    parts.push(`RTT ${metrics.rttMs}ms`);
+  }
+  if (metrics.retries > 0) {
+    parts.push(`重试 ${metrics.retries}`);
+  }
+  if (metrics.reconnects > 0) {
+    parts.push(`重连 ${metrics.reconnects}`);
+  }
+  if (metrics.btState && metrics.btState !== "UNKNOWN") {
+    parts.push(`BT ${metrics.btState}`);
+  }
+  if (session.supervisorState === "RECONNECTING") {
+    parts.push("重连中");
+  } else if (session.supervisorState === "RESYNCING") {
+    parts.push("同步恢复中");
+  }
+  return parts.join(" · ");
+}
+
 function syncDesktopShellUi() {
   const copy = PAGE_UI_COPY[state.activePage] ?? PAGE_UI_COPY.studio;
   const selectedPortLabel = state.selectedPortPath || "未选择";
+  const telemetryBadge = formatTransportTelemetryBadge(state.serialSession);
   const portStatus = state.serialSession.connected
-    ? `串口已连接：${selectedPortLabel}`
+    ? `串口已连接：${selectedPortLabel}${telemetryBadge ? ` (${telemetryBadge})` : ""}`
     : `串口：${selectedPortLabel}`;
   const hasSelectedPort = Boolean(state.selectedPortPath);
   const controllerReady = isControllerReadyForStudio();
@@ -2743,6 +2878,12 @@ function setStudioBusy(isBusy) {
   els.offsetXRange.disabled = isBusy;
   els.offsetYRange.disabled = isBusy;
   els.recenterStrategyCheckbox.disabled = isBusy;
+  if (els.contourFillSelect) {
+    els.contourFillSelect.disabled = isBusy;
+  }
+  if (els.brushPickerMemoryCheckbox) {
+    els.brushPickerMemoryCheckbox.disabled = isBusy;
+  }
   els.sizeSelect.disabled = isBusy;
   els.brushSizeSelect.disabled = isBusy;
   els.copyButton.disabled = isBusy || state.commands.length === 0;
@@ -2752,6 +2893,19 @@ function setStudioBusy(isBusy) {
 
 function isStudioExecutionActive() {
   return ["running", "paused", "stopping"].includes(state.studio.execution.status);
+}
+
+function syncStudioExecutionProgressUi() {
+  const executionRunning = state.studio.execution.status === "running";
+  const executionPaused = state.studio.execution.status === "paused";
+  const showExecutionEmergencyReset = shouldShowExecutionEmergencyReset();
+
+  els.pauseExecutionButton.disabled = !executionRunning;
+  els.resumeExecutionButton.disabled = !executionPaused;
+  els.stopExecutionButton.disabled = !(executionRunning || executionPaused);
+  els.executionEmergencyPanel.classList.toggle("hidden", !showExecutionEmergencyReset);
+  els.resetExecutionButton.disabled = !showExecutionEmergencyReset;
+  renderStudioExecutionStatus();
 }
 
 function applyStudioExecutionSnapshot(snapshot) {
@@ -2768,8 +2922,15 @@ function applyStudioExecutionSnapshot(snapshot) {
     typeof snapshot.status === "string" ? snapshot.status : state.studio.execution.status;
   const existingLineCount = isNewExecution ? 0 : state.studio.execution.lineCount;
   const lines = Array.isArray(snapshot.lines) ? snapshot.lines : [];
-  const nextLineCount = lines.length;
-  const newLines = lines.slice(existingLineCount);
+  const totalLineCount = Number.isFinite(snapshot.totalLineCount)
+    ? snapshot.totalLineCount
+    : lines.length;
+  const lineOffset = Number.isFinite(snapshot.lineOffset)
+    ? snapshot.lineOffset
+    : Math.max(0, totalLineCount - lines.length);
+  const firstUnreadLine =
+    existingLineCount > totalLineCount ? lineOffset : Math.max(existingLineCount, lineOffset);
+  const newLines = lines.slice(Math.max(0, firstUnreadLine - lineOffset));
   const nextStatusSince =
     isNewExecution || previousStatus !== nextStatus ? Date.now() : state.studio.execution.statusSince;
 
@@ -2800,7 +2961,7 @@ function applyStudioExecutionSnapshot(snapshot) {
       typeof snapshot.error === "string" || snapshot.error === null
         ? snapshot.error
         : state.studio.execution.error,
-    lineCount: nextLineCount,
+    lineCount: Math.max(existingLineCount, totalLineCount),
     recoverySessionId:
       typeof snapshot.recoverySessionId === "string" || snapshot.recoverySessionId === null
         ? snapshot.recoverySessionId
@@ -2819,17 +2980,25 @@ function applyStudioExecutionSnapshot(snapshot) {
     stopStudioExecutionPolling();
   }
 
-  if (
+  const stateTransitioned =
+    isNewExecution ||
     previousStatus !== state.studio.execution.status ||
-    previousRecoverySessionId !== state.studio.execution.recoverySessionId
-  ) {
-    void refreshRecoverySessions();
-  }
+    previousRecoverySessionId !== state.studio.execution.recoverySessionId;
 
-  syncStudioUi();
+  if (stateTransitioned) {
+    void refreshRecoverySessions();
+    syncStudioUi();
+  } else {
+    syncStudioExecutionProgressUi();
+  }
 }
 
 async function pollStudioExecutionStatus() {
+  if (studioExecutionPollInFlight) {
+    return;
+  }
+
+  studioExecutionPollInFlight = true;
   try {
     const response = await fetch("/api/execution/status");
     const payload = await response.json();
@@ -2844,6 +3013,8 @@ async function pollStudioExecutionStatus() {
   } catch (error) {
     stopStudioExecutionPolling();
     appendLog(els.studioLogOutput, `读取绘制状态失败：${getErrorMessage(error)}`);
+  } finally {
+    studioExecutionPollInFlight = false;
   }
 }
 
@@ -2853,8 +3024,156 @@ function startStudioExecutionPolling() {
   }
 
   studioExecutionPollTimer = window.setInterval(() => {
+    if (appEventSourceConnected) {
+      return;
+    }
     void pollStudioExecutionStatus();
   }, 800);
+}
+
+function connectAppEventStream() {
+  if (typeof window.EventSource !== "function") {
+    return;
+  }
+
+  if (appEventSource) {
+    try {
+      appEventSource.close();
+    } catch {
+      // Ignore close failures.
+    }
+    appEventSource = null;
+  }
+
+  const stream = new window.EventSource("/api/events");
+  appEventSource = stream;
+
+  stream.addEventListener("open", () => {
+    appEventSourceConnected = true;
+  });
+
+  stream.addEventListener("init", (event) => {
+    appEventSourceConnected = true;
+    try {
+      const payload = JSON.parse(event.data);
+      applySerialSessionSnapshot(payload.session);
+      applyStudioExecutionSnapshot(payload.execution);
+      if (payload.flash) {
+        applyFirmwareFlashSnapshot(payload.flash);
+      }
+    } catch {
+      // Ignore malformed SSE payloads.
+    }
+  });
+
+  stream.addEventListener("execution.status", (event) => {
+    try {
+      const payload = JSON.parse(event.data);
+      applyStudioExecutionSnapshot(payload.execution);
+      applySerialSessionSnapshot(payload.session);
+    } catch {
+      // Ignore malformed SSE payloads.
+    }
+  });
+
+  stream.addEventListener("execution.log", (event) => {
+    try {
+      const payload = JSON.parse(event.data);
+      if (
+        payload &&
+        payload.id === state.studio.execution.id &&
+        typeof payload.seq === "number" &&
+        payload.seq > state.studio.execution.lineCount &&
+        typeof payload.line === "string"
+      ) {
+        state.studio.execution.lineCount = payload.seq;
+        appendLog(els.studioLogOutput, `[device] ${payload.line}`);
+        updateControllerStatusFromLines([payload.line]);
+      }
+    } catch {
+      // Ignore malformed SSE payloads.
+    }
+  });
+
+  stream.addEventListener("session.status", (event) => {
+    try {
+      const payload = JSON.parse(event.data);
+      applySerialSessionSnapshot(payload.session);
+    } catch {
+      // Ignore malformed SSE payloads.
+    }
+  });
+
+  stream.addEventListener("supervisor.status", (event) => {
+    try {
+      const payload = JSON.parse(event.data);
+      if (payload.session) {
+        applySerialSessionSnapshot(payload.session);
+      }
+    } catch {
+      // Ignore malformed SSE payloads.
+    }
+  });
+
+  stream.addEventListener("controller.line", (event) => {
+    try {
+      const payload = JSON.parse(event.data);
+      if (typeof payload?.line === "string") {
+        updateControllerStatusFromLines([payload.line]);
+        appendControllerStatusDiagnosticLines([payload.line]);
+      }
+    } catch {
+      // Ignore malformed SSE payloads.
+    }
+  });
+
+  stream.addEventListener("flash.status", (event) => {
+    try {
+      const payload = JSON.parse(event.data);
+      applySerialSessionSnapshot(payload.session);
+      applyFirmwareFlashSnapshot(payload.flash);
+      if (
+        payload.flash?.status === "completed" ||
+        payload.flash?.status === "failed" ||
+        payload.flash?.status === "cancelled"
+      ) {
+        stopFirmwareFlashPolling();
+        void refreshPorts({
+          log: (message) => appendLog(els.firmwareLogOutput, message),
+        });
+      }
+      syncFirmwareUi();
+    } catch {
+      // Ignore malformed SSE payloads.
+    }
+  });
+
+  stream.addEventListener("system.suspend", () => {
+    appendLog(els.studioLogOutput, "检测到系统休眠，已自动暂停并保存当前绘制恢复点。");
+  });
+
+  stream.addEventListener("system.resume", (event) => {
+    try {
+      const payload = JSON.parse(event.data);
+      applySerialSessionSnapshot(payload.session);
+    } catch {
+      // Ignore malformed SSE payloads.
+    }
+    appendLog(els.studioLogOutput, "系统已从休眠唤醒，正在检测串口连接状态。");
+  });
+
+  stream.addEventListener("error", () => {
+    appEventSourceConnected = false;
+    if (stream.readyState === window.EventSource.CLOSED) {
+      if (appEventSourceReconnectTimer) {
+        window.clearTimeout(appEventSourceReconnectTimer);
+      }
+      appEventSourceReconnectTimer = window.setTimeout(() => {
+        appEventSourceReconnectTimer = null;
+        connectAppEventStream();
+      }, 2_000);
+    }
+  });
 }
 
 function stopStudioExecutionPolling() {
@@ -2884,13 +3203,13 @@ async function sendStudioExecutionControl(action, label) {
     if (action === "pause") {
       appendLog(
         els.studioLogOutput,
-        "暂停会在当前命令完成后生效；如果此时 Switch 还会继续动一下，这是正常现象。",
+        "已请求暂停，请等设备停笔后再操作。",
       );
     }
     if (action === "stop") {
       appendLog(
         els.studioLogOutput,
-        "中断会在当前命令完成后生效；随后会保存恢复点，供你重新进入绘画页后继续。",
+        "已请求停笔。继续前请检查画布和当前工具，保存并重新进入绘画页。",
       );
     }
     applyStudioExecutionSnapshot(payload.execution);
@@ -3016,7 +3335,7 @@ async function resumeRecoverySession(sessionId) {
   }
 
   const shouldResume = confirmUi(
-    "请确认：你已经先在 Switch 里保存当前画作，并且已经手动重新进入绘画页；恢复时会自动重新切到这次任务保存的笔刷。从这里开始不要再手动改笔刷，也不要再移动页面。现在开始从恢复点继续吗？",
+    "请先确认设备已停笔，检查填色和轮廓，保存画作并重新进入绘画页。确认光标居中、工具是画笔、笔刷菜单和色盘均已复位后再继续。现在从恢复点继续吗？",
   );
 
   if (!shouldResume) {
@@ -3114,9 +3433,17 @@ function applySerialSessionSnapshot(snapshot) {
         ? snapshot.idleTimeoutMs
         : state.serialSession.idleTimeoutMs,
     lastUsedAt: typeof snapshot.lastUsedAt === "number" ? snapshot.lastUsedAt : null,
+    protocolVersion: snapshot.protocolVersion === 2 ? 2 : 1,
+    transportMetrics:
+      snapshot.transportMetrics && typeof snapshot.transportMetrics === "object"
+        ? snapshot.transportMetrics
+        : null,
+    supervisorState:
+      typeof snapshot.supervisorState === "string" ? snapshot.supervisorState : null,
   };
   syncControllerUi();
   syncTimingLabUi();
+  syncDesktopShellUi();
 }
 
 async function loadSerialSessionStatus() {
@@ -3143,19 +3470,23 @@ async function loadSerialSessionStatus() {
 
 function renderSerialSessionStatus() {
   const session = state.serialSession;
-  const idleMinutes = Math.max(1, Math.round(session.idleTimeoutMs / 60_000));
+  const telemetryBadge = formatTransportTelemetryBadge(session);
 
   if (session.busy) {
     els.controllerSerialSessionStatus.textContent =
       session.portPath && session.baudRate
-        ? `串口正在使用中：${session.portPath} @ ${session.baudRate}。`
+        ? `串口正在使用中：${session.portPath} @ ${session.baudRate}${telemetryBadge ? ` · ${telemetryBadge}` : ""}。`
         : "串口命令正在执行中。";
     return;
   }
 
   if (session.connected) {
+    const idleNote =
+      session.idleTimeoutMs > 0
+        ? `，空闲 ${Math.max(1, Math.round(session.idleTimeoutMs / 60_000))} 分钟后自动断开`
+        : "，长连接保活已启用";
     els.controllerSerialSessionStatus.textContent =
-      `串口保持连接：${session.portPath ?? "-"} @ ${session.baudRate ?? "-"}，空闲 ${idleMinutes} 分钟后自动断开。`;
+      `串口保持连接：${session.portPath ?? "-"} @ ${session.baudRate ?? "-"}${telemetryBadge ? ` · ${telemetryBadge}` : ""}${idleNote}。`;
     return;
   }
 
@@ -3513,16 +3844,16 @@ function renderStudioExecutionStatus() {
       els.studioExecutionStatus.textContent = `绘制已暂停：${execution.completedCommands} / ${execution.totalCommands}。如果你刚点了暂停，看到 Switch 还会把最后一条已发出的命令跑完，这是正常现象。`;
       break;
     case "stopping":
-      els.studioExecutionStatus.textContent = `正在中断绘制：${execution.completedCommands} / ${execution.totalCommands}。Switch 还会先跑完当前命令，然后保存恢复点；如果长时间卡在这里，下面会出现应急按钮。`;
+      els.studioExecutionStatus.textContent = `正在中断绘制：${execution.completedCommands} / ${execution.totalCommands}。正在等待停笔确认并保存进度。`;
       break;
     case "completed":
       els.studioExecutionStatus.textContent = `绘制已完成：${execution.completedCommands} / ${execution.totalCommands}`;
       break;
     case "stopped":
-      els.studioExecutionStatus.textContent = `绘制已中断并保存恢复点：${execution.completedCommands} / ${execution.totalCommands}。请先在 Switch 里保存，再手动重新进入绘画页后继续；恢复时会自动重新切到上次保存的笔刷。`;
+      els.studioExecutionStatus.textContent = `绘制已中断并保存恢复点：${execution.completedCommands} / ${execution.totalCommands}。请先在 Switch 里保存，再手动重新进入绘画页后继续。`;
       break;
     case "failed":
-      els.studioExecutionStatus.textContent = `绘制异常中断：${execution.error ?? "请查看执行日志。"} 请先在 Switch 里保存，再手动重新进入绘画页后，从下方恢复任务继续；恢复时会自动重新切到上次保存的笔刷。`;
+      els.studioExecutionStatus.textContent = `绘制异常中断：${execution.error ?? "请查看执行日志。"} 请先确认设备已停笔，检查画布和工具后再继续。`;
       break;
     default:
       els.studioExecutionStatus.textContent = "当前未开始绘制。";
@@ -3690,6 +4021,21 @@ function syncStudioUi() {
   els.offsetYInput.value = String(state.studio.imageOffsetYPercent);
   els.recenterStrategyCheckbox.checked =
     normalizeRecenterStrategy(state.studio.recenterStrategy) === "time-saving";
+  if (els.contourFillSelect) {
+    els.contourFillSelect.value = normalizeContourFillMode(state.studio.contourFill);
+  }
+  if (els.contourFillHint) {
+    const { contourFill, brushSize, brushShape } = state.studio;
+    els.contourFillHint.hidden = contourFill === "off";
+    els.contourFillHint.textContent = brushSize !== 1 || brushShape !== "square"
+      ? "当前笔刷使用纯笔刷绘制。要尝试油漆桶，请选 1 号方笔。"
+      : contourFill === "background"
+        ? "预填充适用于铺满 256 × 256 画布的彩色图，不支持模板。"
+        : "只填充安全且能节省时间的区域。请使用空白白色画布。";
+  }
+  if (els.brushPickerMemoryCheckbox) {
+    els.brushPickerMemoryCheckbox.checked = state.studio.brushPickerRemembersSelection !== false;
+  }
   els.previewGuideSelect.value = state.studio.previewGuideMode;
   els.previewCanvas.dataset.guide = state.studio.previewGuideMode;
   els.colorModeSelect.value = state.studio.colorMode;
@@ -3748,6 +4094,12 @@ function syncStudioUi() {
   els.offsetYInput.disabled = state.studio.busy || executionActive;
   els.colorModeSelect.disabled = state.studio.busy || executionActive;
   els.recenterStrategyCheckbox.disabled = state.studio.busy || executionActive;
+  if (els.contourFillSelect) {
+    els.contourFillSelect.disabled = state.studio.busy || executionActive;
+  }
+  if (els.brushPickerMemoryCheckbox) {
+    els.brushPickerMemoryCheckbox.disabled = state.studio.busy || executionActive;
+  }
   els.autoRemoveBackgroundCheckbox.disabled = state.studio.busy || executionActive;
   els.previewGuideSelect.disabled = false;
   els.colorCountSelect.disabled =
@@ -3825,8 +4177,16 @@ function syncStudioUi() {
     return;
   }
 
+  if (state.studio.fillCount > 0) {
+    els.executionHint.textContent =
+      "当前脚本含油漆桶指令。请从空白白色画布开始，保持默认色盘、画笔工具和居中光标。绘制时请勿操作手柄或屏幕。";
+    renderStudioConnectionStatus();
+    syncDesktopShellUi();
+    return;
+  }
+
   els.executionHint.textContent =
-    state.studio.colorMode === "mono"
+    generatedProfile.colorMode === "mono"
       ? `当前会把按 ${generatedProfile.imageScalePercent}% 缩放、${describeImagePosition(generatedProfile.imageOffsetXPercent, generatedProfile.imageOffsetYPercent, false)}后的 256x256 黑白脚本通过串口发送到 ${state.selectedPortPath}，模板为“${generatedProfile.templateLabel}”。开始后 ESP32 会先按 X、X 打开笔刷页，从默认的 7 像素圆点笔刷自动切到 ${generatedProfile.brushSize} 像素${generatedProfile.brushShape === "round" ? "圆形像素笔刷" : "方块像素笔刷"}，并连按三次 A 完成选中和返回画布；随后会额外等待约 3 秒，再从画布中心继续翻译成方向键移动与 A 绘制。`
       : generatedProfile.colorMode === "official"
         ? `当前会把按 ${generatedProfile.imageScalePercent}% 缩放、${describeImagePosition(generatedProfile.imageOffsetXPercent, generatedProfile.imageOffsetYPercent, false)}后的 256x256 官方色脚本通过串口发送到 ${state.selectedPortPath}，模板为“${generatedProfile.templateLabel}”。请先保持右侧 9 个槽位默认颜色不变；开始后 ESP32 会先按 X、X 打开笔刷页，从默认的 7 像素圆点笔刷自动切到 ${generatedProfile.brushSize} 像素${generatedProfile.brushShape === "round" ? "圆形像素笔刷" : "方块像素笔刷"}，并连按三次 A 完成选中和返回画布；随后会额外等待约 3 秒，再按这组默认槽位状态去配置内置 7x12 色盘并继续绘制。`
@@ -4777,16 +5137,50 @@ function summarizeFirmwareError(message) {
   return summaryLine ?? "刷入失败，请查看下方日志。";
 }
 
+const MAX_UI_LOG_LINES = 1_000;
+const logLineBuffers = new WeakMap();
+const logTranslatedBuffers = new WeakMap();
+
+function ensureLogBuffers(element) {
+  let rawLines = logLineBuffers.get(element);
+  let translatedLines = logTranslatedBuffers.get(element);
+  if (!rawLines || !translatedLines) {
+    const emptyLine = getEmptyLogSource(element);
+    rawLines = emptyLine ? [emptyLine] : [];
+    translatedLines = emptyLine ? [translateUiText(emptyLine)] : [];
+    logLineBuffers.set(element, rawLines);
+    logTranslatedBuffers.set(element, translatedLines);
+    logSources.set(element, rawLines.join("\n"));
+  }
+  return { rawLines, translatedLines };
+}
+
 function appendLog(element, message) {
   const time = new Date().toLocaleTimeString();
-  const source = getLogSource(element);
-  const nextSource = `${source}\n[${time}] ${message}`.trim();
-  setLogSource(element, nextSource);
+  const entry = `[${time}] ${message}`;
+  const { rawLines, translatedLines } = ensureLogBuffers(element);
+
+  rawLines.push(entry);
+  translatedLines.push(translateUiText(entry));
+
+  if (rawLines.length > MAX_UI_LOG_LINES) {
+    const excess = rawLines.length - MAX_UI_LOG_LINES;
+    rawLines.splice(0, excess);
+    translatedLines.splice(0, excess);
+  }
+
+  logSources.set(element, rawLines.join("\n"));
+  element.textContent = translatedLines.join("\n");
   element.scrollTop = element.scrollHeight;
 }
 
 function clearLog(element) {
-  setLogSource(element, getEmptyLogSource(element));
+  const emptySource = getEmptyLogSource(element);
+  const rawLines = emptySource ? [emptySource] : [];
+  const translatedLines = emptySource ? [translateUiText(emptySource)] : [];
+  logLineBuffers.set(element, rawLines);
+  logTranslatedBuffers.set(element, translatedLines);
+  setLogSource(element, emptySource);
   element.scrollTop = 0;
 }
 
@@ -4876,8 +5270,12 @@ function writeClipboardTextWithSelection(text) {
 }
 
 function setLogSource(element, source) {
-  logSources.set(element, source);
-  element.textContent = translateUiBlock(source);
+  const rawLines = source ? source.split("\n").slice(-MAX_UI_LOG_LINES) : [];
+  const translatedLines = rawLines.map((line) => translateUiText(line));
+  logLineBuffers.set(element, rawLines);
+  logTranslatedBuffers.set(element, translatedLines);
+  logSources.set(element, rawLines.join("\n"));
+  element.textContent = translatedLines.join("\n");
 }
 
 function refreshLogsForLanguage() {
@@ -4887,8 +5285,10 @@ function refreshLogsForLanguage() {
     els.controllerLogOutput,
     els.timingLogOutput,
   ].forEach((element) => {
-    const source = getLogSource(element);
-    element.textContent = translateUiBlock(source);
+    const { rawLines } = ensureLogBuffers(element);
+    const translatedLines = rawLines.map((line) => translateUiText(line));
+    logTranslatedBuffers.set(element, translatedLines);
+    element.textContent = translatedLines.join("\n");
   });
 }
 
@@ -5269,6 +5669,7 @@ async function init() {
   syncControllerUi();
   syncTimingLabUi();
   renderControllerStatus();
+  connectAppEventStream();
 
   if (state.serialSession.connected && state.selectedPortPath) {
     void requestControllerStatus();

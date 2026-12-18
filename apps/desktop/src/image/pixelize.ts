@@ -1,9 +1,6 @@
-import sharp from "sharp";
-
-import type { DrawingMask, DrawingProfile, PixelMap, PixelizationResult, RgbColor } from "../types.js";
+import type { DrawingMask, DrawingProfile, PixelMap, PixelizationResult, RawImageData, RgbColor } from "../types.js";
 import { createBrushGrid } from "../brushGrid.js";
-import { colorDistanceSquared, parseHexColor } from "../utils/colors.js";
-import type { RawImageData } from "../types.js";
+import { parseHexColor } from "../utils/colors.js";
 import { loadImage, type ImageSource } from "./loadImage.js";
 import {
   applyDrawingMask,
@@ -11,6 +8,7 @@ import {
   isDrawingMaskCellEnabled,
   type DrawingMaskCoverageMap,
 } from "./drawingMask.js";
+import { oklabDistanceSquared, rgbToOklab, type OklabColor } from "./oklab.js";
 import { autoRemoveBackground } from "./removeBackground.js";
 import { resizeImage } from "./resizeImage.js";
 import { quantizePixels } from "./quantize.js";
@@ -19,6 +17,7 @@ interface PixelColorUsage {
   colorIndex: number;
   colorHex: string;
   rgb: RgbColor;
+  lab: OklabColor;
   count: number;
 }
 
@@ -33,18 +32,6 @@ async function readRawImage(imageSource: ImageSource): Promise<RawImageData> {
     channels: info.channels,
     data,
   };
-}
-
-async function encodeRawImageAsPng(image: RawImageData): Promise<Buffer> {
-  return sharp(image.data, {
-    raw: {
-      width: image.width,
-      height: image.height,
-      channels: image.channels as 1 | 2 | 3 | 4,
-    },
-  })
-    .png()
-    .toBuffer();
 }
 
 function collapsePixelMapForBrush(
@@ -172,14 +159,14 @@ function collapsePixelMapForBrush(
 }
 
 function findNearestPixelColorUsage(
-  rgb: RgbColor,
-  usages: PixelColorUsage[],
+  lab: OklabColor,
+  usages: readonly PixelColorUsage[],
 ): PixelColorUsage | undefined {
   let nearestUsage = usages[0];
   let nearestDistance = Number.POSITIVE_INFINITY;
 
   for (const usage of usages) {
-    const distance = colorDistanceSquared(rgb, usage.rgb);
+    const distance = oklabDistanceSquared(lab, usage.lab);
 
     if (distance < nearestDistance) {
       nearestDistance = distance;
@@ -188,6 +175,76 @@ function findNearestPixelColorUsage(
   }
 
   return nearestUsage;
+}
+
+function selectPerceptualSubset(
+  allUsages: readonly PixelColorUsage[],
+  colorCount: number,
+): PixelColorUsage[] {
+  // Deterministic perceptual error-minimizing subset selection (weighted farthest-point
+  // in Oklab): starts with the dominant color, then greedily adds the color whose
+  // inclusion reduces weighted perceptual error `sqrt(count) * minDistSq(u, selected)`
+  // the most. This preserves small high-contrast accents (eyes, outlines, highlights)
+  // while merging near-duplicate background shades.
+  const sorted = [...allUsages].sort(
+    (left, right) => right.count - left.count || left.colorIndex - right.colorIndex,
+  );
+  const first = sorted[0];
+  if (!first) {
+    return [];
+  }
+
+  const selected: PixelColorUsage[] = [first];
+  const chosen = new Uint8Array(sorted.length);
+  chosen[0] = 1;
+  const minDistSq = new Float64Array(sorted.length);
+
+  for (let i = 1; i < sorted.length; i += 1) {
+    minDistSq[i] = oklabDistanceSquared(sorted[i]!.lab, first.lab);
+  }
+
+  while (selected.length < colorCount && selected.length < sorted.length) {
+    let bestIdx = -1;
+    let bestScore = -1;
+
+    for (let i = 0; i < sorted.length; i += 1) {
+      if (chosen[i] === 1) {
+        continue;
+      }
+
+      const usage = sorted[i]!;
+      const score = Math.sqrt(usage.count) * (minDistSq[i] ?? 0);
+      if (
+        score > bestScore ||
+        (score === bestScore &&
+          bestIdx >= 0 &&
+          usage.colorIndex < sorted[bestIdx]!.colorIndex)
+      ) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx < 0) {
+      break;
+    }
+
+    const picked = sorted[bestIdx]!;
+    chosen[bestIdx] = 1;
+    selected.push(picked);
+
+    for (let i = 0; i < sorted.length; i += 1) {
+      if (chosen[i] === 1) {
+        continue;
+      }
+      const distSq = oklabDistanceSquared(sorted[i]!.lab, picked.lab);
+      if (distSq < (minDistSq[i] ?? Number.POSITIVE_INFINITY)) {
+        minDistSq[i] = distSq;
+      }
+    }
+  }
+
+  return selected;
 }
 
 function limitPixelMapColors(pixelMap: PixelMap, colorCount: number): PixelMap {
@@ -210,10 +267,12 @@ function limitPixelMapColors(pixelMap: PixelMap, colorCount: number): PixelMap {
         continue;
       }
 
+      const rgb = parseHexColor(pixel.colorHex);
       colorUsageByIndex.set(pixel.colorIndex, {
         colorIndex: pixel.colorIndex,
         colorHex: pixel.colorHex,
-        rgb: parseHexColor(pixel.colorHex),
+        rgb,
+        lab: rgbToOklab(rgb),
         count: 1,
       });
     }
@@ -223,10 +282,19 @@ function limitPixelMapColors(pixelMap: PixelMap, colorCount: number): PixelMap {
     return pixelMap;
   }
 
-  const selectedUsages = Array.from(colorUsageByIndex.values())
-    .sort((left, right) => right.count - left.count || left.colorIndex - right.colorIndex)
-    .slice(0, colorCount);
+  const selectedUsages = selectPerceptualSubset(Array.from(colorUsageByIndex.values()), colorCount);
   const selectedUsageIndexes = new Set(selectedUsages.map((usage) => usage.colorIndex));
+  const remapByColorIndex = new Map<number, PixelColorUsage>();
+
+  for (const [colorIndex, usage] of colorUsageByIndex.entries()) {
+    if (selectedUsageIndexes.has(colorIndex)) {
+      continue;
+    }
+    const nearest = findNearestPixelColorUsage(usage.lab, selectedUsages);
+    if (nearest) {
+      remapByColorIndex.set(colorIndex, nearest);
+    }
+  }
 
   return pixelMap.map((row) =>
     row.map((pixel) => {
@@ -234,12 +302,7 @@ function limitPixelMapColors(pixelMap: PixelMap, colorCount: number): PixelMap {
         return pixel;
       }
 
-      const sourceUsage = colorUsageByIndex.get(pixel.colorIndex);
-      const nearestUsage = findNearestPixelColorUsage(
-        sourceUsage?.rgb ?? parseHexColor(pixel.colorHex),
-        selectedUsages,
-      );
-
+      const nearestUsage = remapByColorIndex.get(pixel.colorIndex);
       if (!nearestUsage) {
         return pixel;
       }
@@ -279,9 +342,10 @@ export async function pixelizeImage(
       ? { offsetYPercent: options.imageOffsetYPercent }
       : {}),
   };
-  const resizeSource =
+  // Pass RawImageData directly to resizeImage after background removal — zero PNG re-encode!
+  const resizeSource: ImageSource | RawImageData =
     options?.removeBackground === true
-      ? await encodeRawImageAsPng(autoRemoveBackground(await readRawImage(imageSource)))
+      ? autoRemoveBackground(await readRawImage(imageSource))
       : imageSource;
   const resizedImage = await resizeImage(resizeSource, resizeOptions);
   const maskedImage = applyDrawingMask(resizedImage, options?.drawingMask ?? null);

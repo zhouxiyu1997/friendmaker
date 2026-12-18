@@ -377,6 +377,27 @@
               </span>
             </label>
 
+            <div class="field-grid">
+              <label for="contour-fill-select">
+                <span>油漆桶填充模式</span>
+                <select id="contour-fill-select">
+                  <option value="off">关闭（纯笔刷）</option>
+                  <option value="background" selected>背景预填充（推荐）</option>
+                  <option value="hybrid">混合轮廓填充（极速）</option>
+                </select>
+              </label>
+            </div>
+
+            <p class="hint" id="contour-fill-hint"></p>
+
+            <label class="checkbox-card" for="brush-picker-memory-checkbox">
+              <input id="brush-picker-memory-checkbox" type="checkbox" checked />
+              <span class="checkbox-copy">
+                <strong>笔刷菜单记住上次选中的大小</strong>
+                <small>适配实机 Switch 笔刷页记忆行为，多笔刷切换时按上次位置相对移动。</small>
+              </span>
+            </label>
+
             <label class="checkbox-card recenter-card hidden" for="recenter-strategy-checkbox">
               <input id="recenter-strategy-checkbox" type="checkbox" />
               <span class="checkbox-copy">
@@ -420,13 +441,13 @@
               <button id="stop-execution-button" class="ghost" type="button" disabled>中断并保存恢复点</button>
             </div>
 
-            <p class="hint">暂停和中断会在当前命令完成后生效。</p>
+            <p class="hint">中断后请先确认设备已停笔。若刚使用油漆桶，请检查工具和画布。</p>
             <p class="hint" id="studio-execution-status">当前未开始绘制。</p>
             <section id="execution-emergency-panel" class="execution-emergency hidden" aria-label="应急操作">
               <p class="hint">
                 仅在中断长时间无响应时使用。
               </p>
-              <button id="reset-execution-button" class="ghost danger" type="button" disabled>强制清除卡住状态</button>
+              <button id="reset-execution-button" class="ghost danger" type="button" disabled>重试停笔并重置</button>
             </section>
 
             <section class="recovery-panel" aria-label="恢复任务">

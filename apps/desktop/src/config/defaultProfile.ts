@@ -1,5 +1,6 @@
-import type { DrawingProfile } from "../types.js";
+import type { DrawingProfile, TurboOptions } from "../types.js";
 import { rgbToHex } from "../utils/colors.js";
+import { TIMING_PRESETS } from "../protocol/timing.js";
 import { OFFICIAL_PALETTE } from "./officialPalette.js";
 
 function hslToRgb(hue: number, saturation: number, lightness: number) {
@@ -86,6 +87,24 @@ function buildReferencePalette(): string[] {
 export const DEFAULT_PALETTE = buildReferencePalette();
 export const DEFAULT_OFFICIAL_PALETTE = OFFICIAL_PALETTE;
 export const DEFAULT_ACK_TIMEOUT_MS = 5_000;
+export { TIMING_PRESETS };
+
+export const DEFAULT_TURBO_OPTIONS: Required<TurboOptions> = {
+  multiBrush: true,
+  fastPalette: true,
+  skipWhiteBackground: true,
+  diagonalMove: false,
+  continuousHoldMove: false,
+  brushExitSettleMs: 3_000,
+  contourFill: "background",
+  brushPickerRemembersSelection: true,
+  fillSwitchSettleMs: 650,
+  fillActionSettleMs: 600,
+  fillReturnSettleMs: 650,
+  fillUseSubmenu: false,
+  fillMinZonePixels: 350,
+  fillMinSeedClearance: 3,
+};
 
 export const DEFAULT_PROFILE: DrawingProfile = {
   profileName: "switch-mono-256",
@@ -94,9 +113,9 @@ export const DEFAULT_PROFILE: DrawingProfile = {
   canvasHeight: 256,
   resizeMode: "cover",
   cellMoveDuration: 80,
-  inputDelay: 45,
-  homeDuration: 1800,
-  buttonPressDuration: 65,
+  inputDelay: TIMING_PRESETS.balanced.inputDelayMs,
+  homeDuration: TIMING_PRESETS.balanced.homeMs,
+  buttonPressDuration: TIMING_PRESETS.balanced.buttonPressMs,
   colorChangeDuration: 450,
   ackTimeoutMs: DEFAULT_ACK_TIMEOUT_MS,
   commandRetryCount: 1,
@@ -112,4 +131,5 @@ export const DEFAULT_PROFILE: DrawingProfile = {
   startColorIndex: 0,
   centerToTopLeftDx: 0,
   centerToTopLeftDy: 0,
+  turbo: { ...DEFAULT_TURBO_OPTIONS },
 };

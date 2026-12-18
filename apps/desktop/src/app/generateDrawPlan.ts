@@ -12,7 +12,15 @@ import {
 } from "../path/scanline.js";
 import { serializeCommands } from "../protocol/serializer.js";
 import type { DrawCommand } from "../protocol/commands.js";
-import type { CanvasBounds, DrawingMask, DrawingProfile, PixelMap, ResumePlan } from "../types.js";
+import type {
+  CanvasBounds,
+  CommandCheckpoint,
+  DrawingMask,
+  DrawingProfile,
+  PixelMap,
+  PlannerStats,
+  ResumePlan,
+} from "../types.js";
 
 export interface DrawPlanPathStats {
   lineRunCount: number;
@@ -30,6 +38,8 @@ export interface DrawPlanPathStats {
 export interface DrawPlan {
   commands: string[];
   resumePlan: ResumePlan;
+  checkpoints?: CommandCheckpoint[];
+  plannerStats?: PlannerStats;
   pixelMap: PixelMap;
   usedColorIndexes: number[];
   paletteHexes: string[];
@@ -67,6 +77,7 @@ export async function generateDrawPlan(
     profile,
     options?.pathStrategy,
     options?.recenterStrategy,
+    { hasDrawingMask: Boolean(options?.drawingMask) },
   );
   const drawCommands = scanlinePlan.commands;
   const imageBounds = calculateCanvasBounds(pixelMap, profile);
@@ -87,6 +98,8 @@ export async function generateDrawPlan(
   return {
     commands: serializeCommands(drawCommands),
     resumePlan: scanlinePlan.resumePlan,
+    checkpoints: scanlinePlan.checkpoints,
+    plannerStats: scanlinePlan.plannerStats,
     pixelMap,
     usedColorIndexes,
     paletteHexes,
@@ -156,7 +169,7 @@ export function calculatePathStats(
   let longMoveOver200 = 0;
 
   for (const command of commands) {
-    if (command.type === "line") {
+    if (command.type === "line" || command.type === "poly") {
       lineRunCount += 1;
       continue;
     }
@@ -165,7 +178,10 @@ export function calculatePathStats(
       continue;
     }
 
-    const steps = Math.abs(command.dx) + Math.abs(command.dy);
+    const steps =
+      command.mode === "diagonal"
+        ? Math.max(Math.abs(command.dx), Math.abs(command.dy))
+        : Math.abs(command.dx) + Math.abs(command.dy);
     maxMoveSteps = Math.max(maxMoveSteps, steps);
 
     if (steps > 50) {

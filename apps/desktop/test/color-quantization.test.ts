@@ -7,7 +7,8 @@ import { generateDrawPlan } from "../src/app/generateDrawPlan.js";
 import { DEFAULT_PALETTE } from "../src/config/defaultProfile.js";
 import { OFFICIAL_PALETTE } from "../src/config/officialPalette.js";
 import { pixelizeImage } from "../src/image/pixelize.js";
-import { colorDistanceSquared, compositeOnWhite, parseHexColor } from "../src/utils/colors.js";
+import { oklabDistanceSquared, rgbToOklab } from "../src/image/oklab.js";
+import { compositeOnWhite, parseHexColor } from "../src/utils/colors.js";
 import type { DrawingProfile } from "../src/types.js";
 
 const OFFICIAL_REGRESSION_TARGETS = [
@@ -109,7 +110,7 @@ async function rawImageToPng(image: RawRgbaImage): Promise<Buffer> {
 function getDirectNearestOfficialColorIndexes(image: RawRgbaImage): number[] {
   const paletteEntries = OFFICIAL_PALETTE.map((colorHex, colorIndex) => ({
     colorIndex,
-    rgb: parseHexColor(colorHex),
+    lab: rgbToOklab(parseHexColor(colorHex)),
   }));
   const usedIndexes = new Set<number>();
 
@@ -128,11 +129,12 @@ function getDirectNearestOfficialColorIndexes(image: RawRgbaImage): number[] {
         image.data[offset + 2] ?? 0,
         alpha,
       );
+      const lab = rgbToOklab(rgb);
       let nearestEntry = paletteEntries[0];
       let nearestDistance = Number.POSITIVE_INFINITY;
 
       for (const entry of paletteEntries) {
-        const distance = colorDistanceSquared(rgb, entry.rgb);
+        const distance = oklabDistanceSquared(lab, entry.lab);
 
         if (distance < nearestDistance) {
           nearestDistance = distance;

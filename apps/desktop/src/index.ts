@@ -6,7 +6,7 @@ import { generateDrawPlan } from "./app/generateDrawPlan.js";
 import { applyCliOptions, parseCliArgs, printHelp } from "./cli/args.js";
 import { loadProfile } from "./config/loadProfile.js";
 import { listPorts } from "./serial/listPorts.js";
-import { SerialAckSender } from "./serial/sender.js";
+import { TransportSupervisor } from "./serial/transportSupervisor.js";
 import { SimulatedAckSender } from "./simulator/sender.js";
 import { formatControllerInputFailureMessage } from "./protocol/timing.js";
 import type { SenderControls } from "./types.js";
@@ -168,7 +168,11 @@ async function main(): Promise<void> {
     throw new Error("Missing required execution target: use --port <device> or --simulate-device");
   }
 
-  const sender = cli.simulateDevice ? new SimulatedAckSender() : new SerialAckSender();
+  const sender = cli.simulateDevice
+    ? new SimulatedAckSender()
+    : new TransportSupervisor({
+        ...(cli.preferV2 !== undefined ? { sessionOptions: { preferV2: cli.preferV2 } } : {}),
+      });
   const cleanupControls = installInteractiveControls(sender);
 
   try {
@@ -191,17 +195,30 @@ async function main(): Promise<void> {
           ? { errorAtCommand: cli.simulateErrorAt }
           : {}),
       });
-      output.write("\nSimulated send finished.\n");
+      const snapshot = sender.getDeviceSnapshot();
+      output.write(
+        `\nSimulated send finished (simulated hardware time: ${formatDuration(snapshot.simulatedTimeMs)}, draws: ${snapshot.drawCount}).\n`,
+      );
     } else {
       await sender.send(serializedCommands, {
         ...commonOptions,
         path: cli.port ?? "",
         baudRate: profile.baudRate,
+        onStateChange: (snap) => {
+          if (snap.state === "RECONNECTING" || snap.state === "RESYNCING") {
+            output.write(
+              `\n[supervisor] state=${snap.state} port=${snap.portPath ?? "-"} reconnects=${snap.totalReconnects}\n`,
+            );
+          }
+        },
       });
       output.write("\nSerial send finished.\n");
     }
   } finally {
     cleanupControls();
+    if (sender instanceof TransportSupervisor) {
+      await sender.close().catch(() => undefined);
+    }
   }
 }
 

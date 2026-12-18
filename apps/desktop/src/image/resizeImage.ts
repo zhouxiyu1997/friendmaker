@@ -3,8 +3,20 @@ import sharp from "sharp";
 import type { RawImageData, ResizeMode } from "../types.js";
 import { loadImage, type ImageSource } from "./loadImage.js";
 
+function isRawImageData(input: ImageSource | RawImageData): input is RawImageData {
+  return (
+    typeof input === "object" &&
+    input !== null &&
+    !Buffer.isBuffer(input) &&
+    "width" in input &&
+    "height" in input &&
+    "channels" in input &&
+    "data" in input
+  );
+}
+
 export async function resizeImage(
-  imageSource: ImageSource,
+  imageSource: ImageSource | RawImageData,
   options: {
     width: number;
     height: number;
@@ -20,9 +32,19 @@ export async function resizeImage(
   const offsetYPercent = normalizeOffsetPercent(options.offsetYPercent);
   const scaledWidth = Math.max(1, Math.round((options.width * scalePercent) / 100));
   const scaledHeight = Math.max(1, Math.round((options.height * scalePercent) / 100));
-  const transparentBackground = { r: 0, g: 0, b: 0, alpha: 0 };
 
-  const { data: resizedBuffer, info: resizedInfo } = await loadImage(imageSource)
+  // Single sharp pipeline: decode (or wrap raw buffer directly) + nearest resize.
+  const baseSharp = isRawImageData(imageSource)
+    ? sharp(imageSource.data, {
+        raw: {
+          width: imageSource.width,
+          height: imageSource.height,
+          channels: imageSource.channels as 1 | 2 | 3 | 4,
+        },
+      }).ensureAlpha()
+    : loadImage(imageSource);
+
+  const { data: resizedBuffer, info: resizedInfo } = await baseSharp
     .resize(scaledWidth, scaledHeight, {
       fit,
       kernel: sharp.kernel.nearest,
@@ -49,50 +71,56 @@ export async function resizeImage(
     offsetYPercent,
     Math.max(0, options.height - visibleHeight),
   );
-  const croppedBuffer = await sharp(resizedBuffer, {
-    raw: {
-      width: resizedInfo.width,
-      height: resizedInfo.height,
-      channels: resizedInfo.channels,
-    },
-  })
-    .extract({
-      left: cropLeft,
-      top: cropTop,
-      width: visibleWidth,
-      height: visibleHeight,
-    })
-    .raw()
-    .toBuffer();
 
-  const { data, info } = await sharp({
-    create: {
+  // Fast path: resized image already matches target dimensions with zero offset.
+  if (
+    resizedInfo.channels === 4 &&
+    resizedInfo.width === options.width &&
+    resizedInfo.height === options.height &&
+    cropLeft === 0 &&
+    cropTop === 0 &&
+    placementLeft === 0 &&
+    placementTop === 0
+  ) {
+    return {
       width: options.width,
       height: options.height,
       channels: 4,
-      background: transparentBackground,
-    },
-  })
-    .composite([
-      {
-        input: croppedBuffer,
-        raw: {
-          width: visibleWidth,
-          height: visibleHeight,
-          channels: resizedInfo.channels,
-        },
-        left: placementLeft,
-        top: placementTop,
-      },
-    ])
-    .raw()
-    .toBuffer({ resolveWithObject: true });
+      data: resizedBuffer,
+    };
+  }
+
+  // Zero-reencode crop + transparent canvas composite via direct row copies.
+  const output = Buffer.alloc(options.width * options.height * 4);
+  const srcChannels = resizedInfo.channels;
+  const srcRowBytes = resizedInfo.width * srcChannels;
+  const dstRowBytes = options.width * 4;
+
+  if (srcChannels === 4) {
+    const copyBytes = visibleWidth * 4;
+    for (let y = 0; y < visibleHeight; y += 1) {
+      const srcStart = (cropTop + y) * srcRowBytes + cropLeft * 4;
+      const dstStart = (placementTop + y) * dstRowBytes + placementLeft * 4;
+      resizedBuffer.copy(output, dstStart, srcStart, srcStart + copyBytes);
+    }
+  } else {
+    for (let y = 0; y < visibleHeight; y += 1) {
+      for (let x = 0; x < visibleWidth; x += 1) {
+        const srcOffset = (cropTop + y) * srcRowBytes + (cropLeft + x) * srcChannels;
+        const dstOffset = (placementTop + y) * dstRowBytes + (placementLeft + x) * 4;
+        output[dstOffset] = resizedBuffer[srcOffset] ?? 0;
+        output[dstOffset + 1] = resizedBuffer[srcOffset + 1] ?? 0;
+        output[dstOffset + 2] = resizedBuffer[srcOffset + 2] ?? 0;
+        output[dstOffset + 3] = srcChannels >= 4 ? (resizedBuffer[srcOffset + 3] ?? 255) : 255;
+      }
+    }
+  }
 
   return {
-    width: info.width,
-    height: info.height,
-    channels: info.channels,
-    data,
+    width: options.width,
+    height: options.height,
+    channels: 4,
+    data: output,
   };
 }
 

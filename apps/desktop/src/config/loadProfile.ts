@@ -1,8 +1,13 @@
 import { readFile } from "node:fs/promises";
 
 import { normalizeBrushShape } from "../brushBehavior.js";
-import type { DrawingProfile } from "../types.js";
-import { DEFAULT_ACK_TIMEOUT_MS, DEFAULT_PALETTE, DEFAULT_PROFILE } from "./defaultProfile.js";
+import type { DrawingProfile, TurboOptions } from "../types.js";
+import {
+  DEFAULT_ACK_TIMEOUT_MS,
+  DEFAULT_PALETTE,
+  DEFAULT_PROFILE,
+  DEFAULT_TURBO_OPTIONS,
+} from "./defaultProfile.js";
 import { OFFICIAL_PALETTE } from "./officialPalette.js";
 
 const VALID_DRAWING_TOOLS = new Set<DrawingProfile["startTool"]>([
@@ -44,9 +49,80 @@ function toBrushSize(value: unknown, fallback: DrawingProfile["brushSize"]): Dra
     : fallback;
 }
 
+function toOptionalBoolean(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
+}
+
+function toContourFillMode(
+  value: unknown,
+  fallback: NonNullable<TurboOptions["contourFill"]>,
+): NonNullable<TurboOptions["contourFill"]> {
+  if (value === "off" || value === "background" || value === "hybrid") {
+    return value;
+  }
+  return fallback;
+}
+
+function parseTurboOptions(raw: unknown): TurboOptions {
+  if (raw === undefined || raw === null || typeof raw !== "object") {
+    return { ...DEFAULT_TURBO_OPTIONS };
+  }
+
+  const candidate = raw as Partial<TurboOptions>;
+  return {
+    multiBrush: toOptionalBoolean(candidate.multiBrush, DEFAULT_TURBO_OPTIONS.multiBrush),
+    fastPalette: toOptionalBoolean(candidate.fastPalette, DEFAULT_TURBO_OPTIONS.fastPalette),
+    skipWhiteBackground: toOptionalBoolean(
+      candidate.skipWhiteBackground,
+      DEFAULT_TURBO_OPTIONS.skipWhiteBackground,
+    ),
+    diagonalMove: toOptionalBoolean(candidate.diagonalMove, DEFAULT_TURBO_OPTIONS.diagonalMove),
+    continuousHoldMove: toOptionalBoolean(
+      candidate.continuousHoldMove,
+      DEFAULT_TURBO_OPTIONS.continuousHoldMove,
+    ),
+    brushExitSettleMs: toNonNegativeNumber(
+      candidate.brushExitSettleMs,
+      DEFAULT_TURBO_OPTIONS.brushExitSettleMs,
+    ),
+    contourFill: toContourFillMode(candidate.contourFill, DEFAULT_TURBO_OPTIONS.contourFill),
+    brushPickerRemembersSelection: toOptionalBoolean(
+      candidate.brushPickerRemembersSelection,
+      DEFAULT_TURBO_OPTIONS.brushPickerRemembersSelection,
+    ),
+    fillSwitchSettleMs: toNonNegativeNumber(
+      candidate.fillSwitchSettleMs,
+      DEFAULT_TURBO_OPTIONS.fillSwitchSettleMs,
+    ),
+    fillActionSettleMs: toNonNegativeNumber(
+      candidate.fillActionSettleMs,
+      DEFAULT_TURBO_OPTIONS.fillActionSettleMs,
+    ),
+    fillReturnSettleMs: toNonNegativeNumber(
+      candidate.fillReturnSettleMs,
+      DEFAULT_TURBO_OPTIONS.fillReturnSettleMs,
+    ),
+    fillUseSubmenu: toOptionalBoolean(
+      candidate.fillUseSubmenu,
+      DEFAULT_TURBO_OPTIONS.fillUseSubmenu,
+    ),
+    fillMinZonePixels: toNonNegativeNumber(
+      candidate.fillMinZonePixels,
+      DEFAULT_TURBO_OPTIONS.fillMinZonePixels,
+    ),
+    fillMinSeedClearance: toNonNegativeNumber(
+      candidate.fillMinSeedClearance,
+      DEFAULT_TURBO_OPTIONS.fillMinSeedClearance,
+    ),
+  };
+}
+
 export async function loadProfile(profilePath?: string): Promise<DrawingProfile> {
   if (!profilePath) {
-    return { ...DEFAULT_PROFILE };
+    return {
+      ...DEFAULT_PROFILE,
+      turbo: DEFAULT_PROFILE.turbo ? { ...DEFAULT_PROFILE.turbo } : { ...DEFAULT_TURBO_OPTIONS },
+    };
   }
 
   const rawContent = await readFile(profilePath, "utf8");
@@ -91,5 +167,6 @@ export async function loadProfile(profilePath?: string): Promise<DrawingProfile>
     startColorIndex: toNonNegativeNumber(parsed.startColorIndex, DEFAULT_PROFILE.startColorIndex),
     centerToTopLeftDx: toNumber(parsed.centerToTopLeftDx, DEFAULT_PROFILE.centerToTopLeftDx),
     centerToTopLeftDy: toNumber(parsed.centerToTopLeftDy, DEFAULT_PROFILE.centerToTopLeftDy),
+    turbo: parseTurboOptions(parsed.turbo),
   };
 }
