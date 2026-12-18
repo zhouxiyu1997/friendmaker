@@ -420,24 +420,24 @@ test("draw plan pixel stats count only drawable cells after masking", async () =
   assert.equal(plan.commands.length > 0, true);
 });
 
-test("dynamic timeouts follow CFG INPUT timing", () => {
+test("dynamic timeouts follow CFG INPUT timing with proportional jitter headroom", () => {
   const timing = { buttonPressMs: 100, inputDelayMs: 100, homeMs: 1800 };
 
   assert.equal(getAckTimeoutForCommand("CFG INPUT 100 100 1800", 500, timing), 500);
-  assert.equal(getAckTimeoutForCommand("M 3 0", 500, timing), 1600);
-  assert.equal(getAckTimeoutForCommand("L 3 0", 500, timing), 1800);
-  assert.equal(getAckTimeoutForCommand("L 6 0 3", 500, timing), 2800);
-  assert.equal(getAckTimeoutForCommand("W 3000", 500, timing), 4000);
-  assert.equal(getAckTimeoutForCommand("H", 500, timing), 4700);
+  assert.equal(getAckTimeoutForCommand("M 3 0", 500, timing), 3_750);
+  assert.equal(getAckTimeoutForCommand("L 3 0", 500, timing), 4_000);
+  assert.equal(getAckTimeoutForCommand("L 6 0 3", 500, timing), 4_750);
+  assert.equal(getAckTimeoutForCommand("W 3000", 500, timing), 4_000);
+  assert.equal(getAckTimeoutForCommand("H", 500, timing), 4_700);
 });
 
-test("stride line timeouts account for discrete movement instead of long-hold jumps", () => {
+test("stride line timeouts reflect continuous held-A execution with proportional headroom", () => {
   const timing = { buttonPressMs: 65, inputDelayMs: 45, homeMs: 1800 };
 
-  assert.equal(getAckTimeoutForCommand("L -38 0 19", 500, timing), 5_510);
+  assert.equal(getAckTimeoutForCommand("L -38 0 19", 500, timing), 8_363);
 });
 
-test("serial sender probes fresh ESP32 serial sessions before first sequenced command", async () => {
+test("serial sender negotiates Protocol v2 and only pulses reset for ROM bootloader recovery", async () => {
   const senderSource = await readFile(
     new URL("../src/serial/sender.ts", import.meta.url),
     "utf8",
@@ -451,23 +451,15 @@ test("serial sender probes fresh ESP32 serial sessions before first sequenced co
   assert.equal(SERIAL_OPEN_RESET_PULSE_MS, 120);
   assert.match(
     senderSource,
-    /const parser = port\.pipe\(new ReadlineParser\(\{ delimiter: "\\n" \}\)\)[\s\S]*await setPortSignals\(port, \{ dtr: false, rts: false, brk: false \}\)[\s\S]*INFO serial_session=signals dtr=false rts=false wait_ms=\$\{SERIAL_OPEN_CONTROL_LINE_SETTLE_MS\}[\s\S]*INFO serial_session=stabilizing detect_ms=\$\{SERIAL_OPEN_RESET_DETECT_WINDOW_MS\} boot_timeout_ms=\$\{SERIAL_OPEN_BOOT_TIMEOUT_MS\}[\s\S]*await stabilizeFreshSerialSession\(parser, port, onDeviceLine\)[\s\S]*await probeFreshSerialSession\(parser, port, onDeviceLine\)/u,
+    /await setPortSignals\(port, \{ dtr: false, rts: false, brk: false \}, signal\)[\s\S]*stabilizeFreshSerialSession\(lineEmitter, port[\s\S]*if \(stabilization\.sawBootloaderBanner\)[\s\S]*await pulseRunModeReset\(port[\s\S]*await this\.tryNegotiateProtocolV2\(port, lineEmitter, signal, onDeviceLine\)/u,
   );
   assert.match(
     senderSource,
-    /INFO serial_session=probe phase=\$\{phase\} command=I timeout_ms=\$\{SERIAL_OPEN_READY_PROBE_TIMEOUT_MS\}[\s\S]*await writeLine\(port, "I"\)[\s\S]*WARN serial_session=probe_timeout phase=\$\{phase\} timeout_ms=\$\{SERIAL_OPEN_READY_PROBE_TIMEOUT_MS\}[\s\S]*INFO serial_session=probe_ready phase=\$\{phase\}/u,
+    /INFO serial_session=probe command=HELLO[\s\S]*PROTO V2 \$\{targetBaud\} \$\{quietFlag\}[\s\S]*INFO serial_session=v2_ready/u,
   );
   assert.match(
     senderSource,
-    /if \(!sawActivity && elapsedMs >= SERIAL_OPEN_RESET_DETECT_WINDOW_MS\)[\s\S]*if \(sawBoot && idleMs >= SERIAL_OPEN_POST_BOOT_SETTLE_MS\)[\s\S]*WARN serial_session=stabilize_timeout boot_seen=false wait_ms=\$\{SERIAL_OPEN_BOOT_TIMEOUT_MS\}/u,
-  );
-  assert.match(
-    senderSource,
-    /async function pulseRunModeReset\(port: SerialPort, onDeviceLine\?: \(line: string\) => void\): Promise<void> \{[\s\S]*await setPortSignals\(port, \{ dtr: false, rts: true, brk: false \}\)[\s\S]*INFO serial_session=reset_pulse dtr=false rts=true wait_ms=\$\{SERIAL_OPEN_RESET_PULSE_MS\}[\s\S]*INFO serial_session=reset_release dtr=false rts=false wait_ms=\$\{SERIAL_OPEN_CONTROL_LINE_SETTLE_MS\}/u,
-  );
-  assert.equal(
-    senderSource.includes('private parserDataHandler: ((rawLine: string | Buffer) => void) | null = null;'),
-    true,
+    /async function pulseRunModeReset\([\s\S]*await setPortSignals\(port, \{ dtr: false, rts: true, brk: false \}, options\.signal\)[\s\S]*INFO serial_session=reset_pulse dtr=false rts=true wait_ms=\$\{SERIAL_OPEN_RESET_PULSE_MS\}[\s\S]*INFO serial_session=reset_release dtr=false rts=false wait_ms=\$\{options\.controlLineSettleMs\}/u,
   );
   assert.equal(senderSource.includes("private passiveDeviceLines: string[] = [];"), true);
   assert.equal(
@@ -475,7 +467,6 @@ test("serial sender probes fresh ESP32 serial sessions before first sequenced co
     true,
   );
   assert.equal(senderSource.includes("pendingLines.forEach((line) => onDeviceLine(line));"), true);
-  assert.equal(senderSource.includes("this.attachParserDataHandler(parser);"), true);
   assert.equal(senderSource.includes("this.flushPassiveDeviceLines(options.onDeviceLine);"), true);
   assert.equal(senderSource.includes("this.beginForegroundDeviceLineCapture();"), true);
 });

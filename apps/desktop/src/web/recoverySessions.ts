@@ -1,9 +1,15 @@
-import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
 
 import { deriveResumeProgress } from "../app/recovery.js";
-import type { BrushShape, BrushSize, ColorMode, ResumePlan } from "../types.js";
+import type {
+  BrushShape,
+  BrushSize,
+  ColorMode,
+  CommandCheckpoint,
+  ResumePlan,
+} from "../types.js";
 
 export type RecoverySessionStatus =
   | "running"
@@ -43,6 +49,7 @@ export interface RecoverySessionRecord {
   lastCompletedSegmentIndex: number | null;
   nextResumeSegmentIndex: number | null;
   nextResumeLabel: string | null;
+  lastCheckpoint?: CommandCheckpoint | null;
   profileSummary: RecoveryProfileSummary;
   serialOptions: RecoverySessionSerialOptions;
   resumePlan: ResumePlan;
@@ -61,6 +68,7 @@ export interface RecoverySessionSummary {
   lastCompletedSegmentIndex: number | null;
   nextResumeSegmentIndex: number | null;
   nextResumeLabel: string | null;
+  lastCheckpoint?: CommandCheckpoint | null;
   profileSummary: RecoveryProfileSummary;
   error: string | null;
 }
@@ -70,10 +78,18 @@ interface RecoverySessionCleanupOptions {
   startup?: boolean;
 }
 
+export interface RecoveryCheckpointThrottleOptions {
+  minIntervalMs?: number;
+  minCommandDelta?: number;
+  force?: boolean;
+}
+
 const DAY_IN_MS = 24 * 60 * 60 * 1_000;
 const COMPLETED_SESSION_RETENTION_MS = 7 * DAY_IN_MS;
 const FAILED_SESSION_RETENTION_MS = 14 * DAY_IN_MS;
 const RECOVERABLE_SESSION_RETENTION_MS = 30 * DAY_IN_MS;
+const DEFAULT_CHECKPOINT_INTERVAL_MS = 2_000;
+const DEFAULT_CHECKPOINT_COMMAND_DELTA = 100;
 const STALE_ACTIVE_SESSION_MESSAGE =
   "The previous drawing session ended unexpectedly. Re-enter the drawing page on your Switch and resume from the saved recovery point; the app will switch back to the saved brush automatically.";
 
@@ -105,6 +121,26 @@ function createJobId(sourceLabel: string, now = new Date()): string {
   return `${timestamp}-${uniqueSuffix}-${sanitizeLabelSegment(path.basename(sourceLabel))}`;
 }
 
+function findLatestCheckpoint(
+  resumePlan: ResumePlan,
+  completedCommands: number,
+): CommandCheckpoint | null {
+  const checkpoints = resumePlan.checkpoints;
+  if (!Array.isArray(checkpoints) || checkpoints.length === 0) {
+    return null;
+  }
+
+  let latest: CommandCheckpoint | null = null;
+  for (const cp of checkpoints) {
+    if (cp.commandIndex <= completedCommands) {
+      latest = cp;
+    } else {
+      break;
+    }
+  }
+  return latest;
+}
+
 function toSummary(record: RecoverySessionRecord): RecoverySessionSummary {
   return {
     jobId: record.jobId,
@@ -118,6 +154,7 @@ function toSummary(record: RecoverySessionRecord): RecoverySessionSummary {
     lastCompletedSegmentIndex: record.lastCompletedSegmentIndex,
     nextResumeSegmentIndex: record.nextResumeSegmentIndex,
     nextResumeLabel: record.nextResumeLabel,
+    ...(record.lastCheckpoint !== undefined ? { lastCheckpoint: record.lastCheckpoint } : {}),
     profileSummary: record.profileSummary,
     error: record.error,
   };
@@ -133,6 +170,7 @@ export function applyRecoveryProgress(
   record.lastCompletedSegmentIndex = progress.lastCompletedSegmentIndex;
   record.nextResumeSegmentIndex = progress.nextResumeSegmentIndex;
   record.nextResumeLabel = progress.nextResumeLabel;
+  record.lastCheckpoint = findLatestCheckpoint(record.resumePlan, progress.completedCommands);
   record.updatedAt = Date.now();
   return record;
 }
@@ -148,7 +186,17 @@ export function applyRecoveryStatus(
   return record;
 }
 
+interface ThrottleState {
+  lastPersistedAt: number;
+  lastPersistedCompleted: number;
+  lastPersistedSegmentIndex: number | null;
+}
+
 export class RecoverySessionStore {
+  private readonly writeQueues = new Map<string, Promise<void>>();
+  private readonly throttleStates = new Map<string, ThrottleState>();
+  private tmpFileCounter = 0;
+
   constructor(private readonly rootDirectory: string) {}
 
   get root(): string {
@@ -182,6 +230,33 @@ export class RecoverySessionStore {
     await mkdir(this.rootDirectory, { recursive: true });
   }
 
+  private async atomicWriteUtf8(targetPath: string, content: string): Promise<void> {
+    await this.ensureRoot();
+    this.tmpFileCounter += 1;
+    const tmpPath = `${targetPath}.${process.pid}.${this.tmpFileCounter}.tmp`;
+    try {
+      await writeFile(tmpPath, content, "utf8");
+      await rename(tmpPath, targetPath);
+    } catch (error) {
+      await rm(tmpPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private enqueueJobWrite(jobId: string, task: () => Promise<void>): Promise<void> {
+    const previous = this.writeQueues.get(jobId) ?? Promise.resolve();
+    const next = previous
+      .catch(() => undefined)
+      .then(task);
+    const tracked = next.finally(() => {
+      if (this.writeQueues.get(jobId) === tracked) {
+        this.writeQueues.delete(jobId);
+      }
+    });
+    this.writeQueues.set(jobId, tracked);
+    return next;
+  }
+
   private shouldRemoveExpiredSession(record: RecoverySessionRecord, now: number): boolean {
     const lastUpdatedAt = Math.max(record.updatedAt, record.createdAt);
     const ageMs = Math.max(0, now - lastUpdatedAt);
@@ -200,10 +275,13 @@ export class RecoverySessionStore {
   }
 
   private async removeSessionFiles(jobId: string): Promise<void> {
-    await Promise.all([
-      rm(this.resumeFilePath(jobId), { force: true }),
-      rm(this.commandsFilePath(jobId), { force: true }),
-    ]);
+    this.throttleStates.delete(jobId);
+    await this.enqueueJobWrite(jobId, async () => {
+      await Promise.all([
+        rm(this.resumeFilePath(jobId), { force: true }),
+        rm(this.commandsFilePath(jobId), { force: true }),
+      ]);
+    });
   }
 
   async cleanupSessions(options: RecoverySessionCleanupOptions = {}): Promise<void> {
@@ -212,9 +290,17 @@ export class RecoverySessionStore {
     const entries = await readdir(this.rootDirectory, { withFileTypes: true });
     const resumeEntries = entries.filter((entry) => entry.isFile() && entry.name.endsWith(".resume.json"));
     const commandEntries = entries.filter((entry) => entry.isFile() && entry.name.endsWith(".commands.txt"));
+    const tempEntries = entries.filter((entry) => entry.isFile() && entry.name.endsWith(".tmp"));
     const resumeJobIds = new Set(
       resumeEntries.map((entry) => entry.name.slice(0, -".resume.json".length)),
     );
+
+    // Clean orphaned atomic write temp files from prior crashes.
+    for (const entry of tempEntries) {
+      if (options.startup) {
+        await rm(path.join(this.rootDirectory, entry.name), { force: true });
+      }
+    }
 
     for (const entry of commandEntries) {
       const jobId = entry.name.slice(0, -".commands.txt".length);
@@ -292,23 +378,80 @@ export class RecoverySessionStore {
       lastCompletedSegmentIndex: progress.lastCompletedSegmentIndex,
       nextResumeSegmentIndex: progress.nextResumeSegmentIndex,
       nextResumeLabel: progress.nextResumeLabel,
+      lastCheckpoint: findLatestCheckpoint(input.resumePlan, progress.completedCommands),
       profileSummary: input.profileSummary,
       serialOptions: input.serialOptions,
       resumePlan: input.resumePlan,
       error: null,
     };
 
-    await writeFile(commandsFilePath, `${input.commands.join("\n")}\n`, "utf8");
+    await this.atomicWriteUtf8(commandsFilePath, `${input.commands.join("\n")}\n`);
     await this.writeSession(record);
+    this.throttleStates.set(jobId, {
+      lastPersistedAt: now,
+      lastPersistedCompleted: record.completedCommands,
+      lastPersistedSegmentIndex: record.lastCompletedSegmentIndex,
+    });
     return record;
   }
 
   async writeSession(record: RecoverySessionRecord): Promise<void> {
-    await this.ensureRoot();
-    await writeFile(this.resumeFilePath(record.jobId), `${JSON.stringify(record, null, 2)}\n`, "utf8");
+    const targetPath = this.resumeFilePath(record.jobId);
+    const serialized = `${JSON.stringify(record, null, 2)}\n`;
+    const now = Date.now();
+    this.throttleStates.set(record.jobId, {
+      lastPersistedAt: now,
+      lastPersistedCompleted: record.completedCommands,
+      lastPersistedSegmentIndex: record.lastCompletedSegmentIndex,
+    });
+    await this.enqueueJobWrite(record.jobId, async () => {
+      await this.atomicWriteUtf8(targetPath, serialized);
+    });
+  }
+
+  /**
+   * Throttled non-blocking progress persistence: writes at most once every `minIntervalMs` (2s)
+   * OR `minCommandDelta` (100 cmds) OR when crossing a segment boundary / final command.
+   */
+  async scheduleProgressWrite(
+    record: RecoverySessionRecord,
+    options: RecoveryCheckpointThrottleOptions = {},
+  ): Promise<boolean> {
+    const minIntervalMs = options.minIntervalMs ?? DEFAULT_CHECKPOINT_INTERVAL_MS;
+    const minCommandDelta = options.minCommandDelta ?? DEFAULT_CHECKPOINT_COMMAND_DELTA;
+    const now = Date.now();
+    const state = this.throttleStates.get(record.jobId);
+    const crossedSegment =
+      state !== undefined && state.lastPersistedSegmentIndex !== record.lastCompletedSegmentIndex;
+    const reachedEnd = record.completedCommands >= record.totalCommands;
+    const commandDelta = state
+      ? Math.abs(record.completedCommands - state.lastPersistedCompleted)
+      : minCommandDelta;
+    const elapsedMs = state ? now - state.lastPersistedAt : minIntervalMs;
+
+    if (
+      !options.force &&
+      !crossedSegment &&
+      !reachedEnd &&
+      commandDelta < minCommandDelta &&
+      elapsedMs < minIntervalMs
+    ) {
+      return false;
+    }
+
+    await this.writeSession(record);
+    return true;
+  }
+
+  async flushSession(record: RecoverySessionRecord): Promise<void> {
+    await this.writeSession(record);
   }
 
   async loadSession(jobId: string): Promise<RecoverySessionRecord> {
+    const pending = this.writeQueues.get(jobId);
+    if (pending) {
+      await pending.catch(() => undefined);
+    }
     const content = await readFile(this.resumeFilePath(jobId), "utf8");
     return JSON.parse(content) as RecoverySessionRecord;
   }
@@ -322,6 +465,9 @@ export class RecoverySessionStore {
   }
 
   async listSessions(): Promise<RecoverySessionSummary[]> {
+    if (this.writeQueues.size > 0) {
+      await Promise.allSettled([...this.writeQueues.values()]);
+    }
     await this.cleanupSessions();
     await this.ensureRoot();
     const entries = await readdir(this.rootDirectory, { withFileTypes: true });

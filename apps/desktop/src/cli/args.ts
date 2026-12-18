@@ -27,6 +27,7 @@ export interface CliOptions {
   palette?: string[];
   simulateAckDelay?: number;
   simulateErrorAt?: number;
+  preferV2?: boolean;
   previewScale: number;
   help: boolean;
 }
@@ -147,6 +148,12 @@ export function parseCliArgs(rawArgs: string[]): CliOptions {
         options.simulateErrorAt = Number.parseInt(readValue(rawArgs, index, arg), 10);
         index += 1;
         break;
+      case "--v2":
+        options.preferV2 = true;
+        break;
+      case "--no-v2":
+        options.preferV2 = false;
+        break;
       case "--list-ports":
         options.listPorts = true;
         break;
@@ -248,6 +255,7 @@ export function printHelp(): string {
     '  --palette <csv>          Palette override, e.g. "#000000,#ffffff,#ff0000,#0000ff"',
     "  --resize contain|cover   Resize strategy",
     "  --baud <n>               Serial baud rate override",
+    "  --v2 / --no-v2           Enable (default) or disable Protocol v2 COBS/CRC16 pipelining",
     "  --help                   Show help",
     "",
     `Bundled demo asset: ${exampleImage}`,

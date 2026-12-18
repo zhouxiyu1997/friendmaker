@@ -116,7 +116,10 @@ interface PlatformIoCompatibilityResult {
 
 interface PlatformIoCompatibilityHooks {
   collectTargets: typeof collectPlatformIoPythonTargets;
-  inspectDependencies: typeof inspectPlatformIoPythonDependencies;
+  inspectDependencies: (
+    pythonPath: string,
+    options?: { env?: NodeJS.ProcessEnv },
+  ) => PlatformIoPythonDependencyProbe | Promise<PlatformIoPythonDependencyProbe>;
   repairDependencies: typeof repairPlatformIoPythonDependencies;
 }
 
@@ -158,15 +161,57 @@ function getPythonRuntimeAsset(): PythonRuntimeAsset | null {
   return PYTHON_RUNTIME_ASSETS[key] ?? null;
 }
 
-function findOnPath(commands: string[]): string | null {
+function runCaptureAsync(
+  command: string,
+  args: string[],
+  options: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+): Promise<{ status: number | null; stdout: string; stderr: string; error?: Error }> {
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timeoutMs = options.timeoutMs ?? 15_000;
+
+    const child = spawn(command, args, {
+      env: options.env,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+
+    const finish = (result: { status: number | null; stdout: string; stderr: string; error?: Error }) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish({ status: null, stdout, stderr, error: new Error(`Process timed out after ${timeoutMs}ms`) });
+    }, timeoutMs);
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      stdout += chunk.toString();
+    });
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      stderr += chunk.toString();
+    });
+    child.on("error", (error) => {
+      finish({ status: null, stdout, stderr, error });
+    });
+    child.on("close", (status) => {
+      finish({ status, stdout, stderr });
+    });
+  });
+}
+
+async function findOnPathAsync(commands: string[]): Promise<string | null> {
   const lookup = process.platform === "win32" ? "where" : "which";
 
   for (const command of commands) {
-    const result = spawnSync(lookup, [command], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-
+    const result = await runCaptureAsync(lookup, [command], { timeoutMs: 5_000 });
     if (result.status !== 0) {
       continue;
     }
@@ -184,15 +229,12 @@ function findOnPath(commands: string[]): string | null {
   return null;
 }
 
-function isPythonExecutable(candidate: string): boolean {
+async function isPythonExecutableAsync(candidate: string): Promise<boolean> {
   if (!existsSync(candidate)) {
     return false;
   }
 
-  const result = spawnSync(candidate, ["--version"], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const result = await runCaptureAsync(candidate, ["--version"], { timeoutMs: 5_000 });
   const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
   return result.status === 0 && /^Python 3\./u.test(output.trim());
 }
@@ -429,13 +471,8 @@ export function buildPlatformIoPythonDependencyProbeFromProcessResult(
   );
 }
 
-export function inspectPlatformIoPythonDependencies(
-  pythonPath: string,
-  options: {
-    env?: NodeJS.ProcessEnv;
-  } = {},
-): PlatformIoPythonDependencyProbe {
-  const checkCode = [
+function buildPythonDependencyProbeCode(): string {
+  return [
     "import importlib.util",
     "import json",
     "missing = []",
@@ -457,10 +494,34 @@ export function inspectPlatformIoPythonDependencies(
     "    probe_error = f'{type(exc).__name__}: {exc}'",
     "print(json.dumps({'missingModules': missing, 'pyparsingVersion': pyparsing_version, 'probeError': probe_error}))",
   ].join("\n");
+}
+
+export function inspectPlatformIoPythonDependencies(
+  pythonPath: string,
+  options: {
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): PlatformIoPythonDependencyProbe {
+  const checkCode = buildPythonDependencyProbeCode();
   const result = spawnSync(pythonPath, ["-c", checkCode], {
     encoding: "utf8",
     env: options.env,
     stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  return buildPlatformIoPythonDependencyProbeFromProcessResult(result);
+}
+
+export async function inspectPlatformIoPythonDependenciesAsync(
+  pythonPath: string,
+  options: {
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): Promise<PlatformIoPythonDependencyProbe> {
+  const checkCode = buildPythonDependencyProbeCode();
+  const result = await runCaptureAsync(pythonPath, ["-c", checkCode], {
+    ...(options.env ? { env: options.env } : {}),
+    timeoutMs: 15_000,
   });
 
   return buildPlatformIoPythonDependencyProbeFromProcessResult(result);
@@ -517,7 +578,7 @@ function getPlatformIoCompatibilityHooks(
 ): PlatformIoCompatibilityHooks {
   return {
     collectTargets: overrides?.collectTargets ?? collectPlatformIoPythonTargets,
-    inspectDependencies: overrides?.inspectDependencies ?? inspectPlatformIoPythonDependencies,
+    inspectDependencies: overrides?.inspectDependencies ?? inspectPlatformIoPythonDependenciesAsync,
     repairDependencies: overrides?.repairDependencies ?? repairPlatformIoPythonDependencies,
   };
 }
@@ -662,7 +723,7 @@ export class FirmwareToolingManager {
       }
     }
 
-    const pathResult = findOnPath(["pio", "platformio"]);
+    const pathResult = await findOnPathAsync(["pio", "platformio"]);
     if (pathResult) {
       return {
         available: true,
@@ -725,7 +786,7 @@ export class FirmwareToolingManager {
 
     for (const target of targets) {
       result.checked += 1;
-      const initialProbe = this.compatibilityHooks.inspectDependencies(target.pythonPath);
+      const initialProbe = await this.compatibilityHooks.inspectDependencies(target.pythonPath);
       if (isPlatformIoPythonCompatibilityReady(initialProbe)) {
         options.onLine?.(`PlatformIO Python compatibility ready: ${target.label}`);
         continue;
@@ -743,7 +804,7 @@ export class FirmwareToolingManager {
           : {},
       );
 
-      const verifiedProbe = this.compatibilityHooks.inspectDependencies(target.pythonPath);
+      const verifiedProbe = await this.compatibilityHooks.inspectDependencies(target.pythonPath);
       if (verifiedProbe.state === "probe_failed") {
         throw new Error(
           `PlatformIO Python compatibility repair could not be verified for ${target.label}: ${formatPlatformIoPythonDependencyProbe(verifiedProbe)}`,
@@ -788,7 +849,7 @@ export class FirmwareToolingManager {
     const runtimeAsset = getPythonRuntimeAsset();
 
     for (const candidate of getPythonCandidates(config, this.pythonRoot)) {
-      if (isPythonExecutable(candidate)) {
+      if (await isPythonExecutableAsync(candidate)) {
         return {
           available: true,
           path: candidate,
@@ -799,8 +860,10 @@ export class FirmwareToolingManager {
       }
     }
 
-    const pathResult = findOnPath(process.platform === "win32" ? ["python"] : ["python3", "python"]);
-    if (pathResult && isPythonExecutable(pathResult)) {
+    const pathResult = await findOnPathAsync(
+      process.platform === "win32" ? ["python"] : ["python3", "python"],
+    );
+    if (pathResult && (await isPythonExecutableAsync(pathResult))) {
       return {
         available: true,
         path: pathResult,
@@ -927,7 +990,13 @@ export class FirmwareToolingManager {
       cwd: this.pythonRoot,
     });
 
-    const pythonPath = getPythonCandidates({}, this.pythonRoot).find(isPythonExecutable);
+    let pythonPath: string | undefined;
+    for (const candidate of getPythonCandidates({}, this.pythonRoot)) {
+      if (await isPythonExecutableAsync(candidate)) {
+        pythonPath = candidate;
+        break;
+      }
+    }
     if (!pythonPath) {
       throw new Error("App-local Python was extracted, but no Python executable was found.");
     }

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, powerMonitor, powerSaveBlocker } from "electron";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
@@ -13,6 +13,24 @@ const repoRoot = path.resolve(__dirname, "..", "..", "..", "..", "..");
 
 let mainWindow: BrowserWindow | null = null;
 let webServer: WebServerHandle | null = null;
+let powerSaveBlockerId: number | null = null;
+let isQuitting = false;
+
+function updatePowerSaveBlocker(active: boolean): void {
+  if (active) {
+    if (powerSaveBlockerId === null || !powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+      powerSaveBlockerId = powerSaveBlocker.start("prevent-app-suspension");
+    }
+    return;
+  }
+
+  if (powerSaveBlockerId !== null) {
+    if (powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+      powerSaveBlocker.stop(powerSaveBlockerId);
+    }
+    powerSaveBlockerId = null;
+  }
+}
 
 function getWindowFromSender(event: Electron.IpcMainInvokeEvent): BrowserWindow | null {
   return BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
@@ -51,7 +69,8 @@ function getWindowsDriverRoot(): string {
 }
 
 function getRecoverySessionsRoot(): string {
-  return path.join(app.getPath("documents"), "FriendMaker", "recovery-sessions");
+  // Store active recovery checkpoints in local userData (never OneDrive-synced Documents).
+  return path.join(app.getPath("userData"), "recovery-sessions");
 }
 
 function hasWhitespace(value: string): boolean {
@@ -163,6 +182,9 @@ async function createMainWindow(): Promise<void> {
     appDataRoot: getPlatformIoSafeDataRoot(),
     recoverySessionsRoot: getRecoverySessionsRoot(),
     windowsDriverRoot: getWindowsDriverRoot(),
+    onActiveWorkChanged: (active) => {
+      updatePowerSaveBlocker(active);
+    },
   });
 
   mainWindow = new BrowserWindow({
@@ -181,7 +203,27 @@ async function createMainWindow(): Promise<void> {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      backgroundThrottling: false,
     },
+  });
+
+  mainWindow.on("close", (event) => {
+    if (isQuitting || !webServer?.hasActiveWork()) {
+      return;
+    }
+
+    const choice = dialog.showMessageBoxSync(mainWindow!, {
+      type: "warning",
+      buttons: ["继续运行", "停止并关闭"],
+      defaultId: 0,
+      cancelId: 0,
+      title: "绘制或刷入仍在进行中",
+      message: "当前仍有活跃的绘制或固件刷入任务。直接关闭会中断任务并保存恢复点，确定要关闭窗口吗？",
+    });
+
+    if (choice === 0) {
+      event.preventDefault();
+    }
   });
 
   mainWindow.on("closed", () => {
@@ -192,6 +234,7 @@ async function createMainWindow(): Promise<void> {
 }
 
 async function stopWebServer(): Promise<void> {
+  updatePowerSaveBlocker(false);
   const handle = webServer;
   webServer = null;
   await handle?.close().catch(() => undefined);
@@ -237,12 +280,30 @@ if (!hasLock) {
     mainWindow.focus();
   });
 
-  app.on("before-quit", () => {
-    void stopWebServer();
+  app.on("before-quit", (event) => {
+    if (isQuitting || !webServer) {
+      updatePowerSaveBlocker(false);
+      return;
+    }
+
+    event.preventDefault();
+    isQuitting = true;
+    void stopWebServer().finally(() => {
+      app.exit(0);
+    });
   });
 
   app.whenReady()
-    .then(createMainWindow)
+    .then(async () => {
+      powerMonitor.on("suspend", () => {
+        void webServer?.handleSystemSuspend().catch(() => undefined);
+      });
+      powerMonitor.on("resume", () => {
+        void webServer?.handleSystemResume().catch(() => undefined);
+      });
+
+      await createMainWindow();
+    })
     .catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       void dialog.showMessageBox({

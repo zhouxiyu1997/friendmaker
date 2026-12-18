@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -7,7 +8,11 @@ import { readFile, rm } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { generateDrawPlan } from "../app/generateDrawPlan.js";
-import { buildRecoveryExecutionPlan, deriveResumeProgress } from "../app/recovery.js";
+import {
+  buildRecoveryExecutionPlan,
+  createCommandLevelResumePlan,
+  deriveResumeProgress,
+} from "../app/recovery.js";
 import {
   getUnsupportedBrushShapeMessage,
   normalizeBrushShape,
@@ -34,8 +39,20 @@ import {
   SerialSessionManager,
   type SerialSessionSnapshot,
 } from "../serial/sender.js";
+import {
+  TransportSupervisor,
+  type RecoveryPrefixResult,
+  type SupervisorSnapshot,
+  type TransportSupervisorOptions,
+} from "../serial/transportSupervisor.js";
 import { SimulatedAckSender } from "../simulator/sender.js";
-import type { ResumePlan, SenderControls } from "../types.js";
+import type {
+  CommandCheckpoint,
+  PlannerStats,
+  ResumePlan,
+  SenderControls,
+  TurboOptions,
+} from "../types.js";
 import {
   RecoverySessionStore,
   applyRecoveryProgress,
@@ -53,27 +70,8 @@ const defaultStaticRoot = path.join(__dirname, "static");
 const defaultFirmwareRoot = resolveDefaultFirmwareRoot();
 const defaultWindowsDriverRoot = resolveDefaultWindowsDriverRoot();
 function resolveDefaultRecoverySessionsRoot(): string {
-  const homeDocumentsRoot = path.join(os.homedir(), "Documents");
-
-  if (process.platform !== "win32") {
-    return path.join(homeDocumentsRoot, "FriendMaker", "recovery-sessions");
-  }
-
-  const oneDriveRoot =
-    process.env.OneDriveConsumer?.trim() ||
-    process.env.OneDriveCommercial?.trim() ||
-    process.env.OneDrive?.trim() ||
-    "";
-  const userProfileRoot = process.env.USERPROFILE?.trim() || "";
-  const windowsCandidates = [
-    oneDriveRoot ? path.join(oneDriveRoot, "Documents") : "",
-    userProfileRoot ? path.join(userProfileRoot, "Documents") : "",
-    homeDocumentsRoot,
-  ].filter((candidate) => candidate.length > 0);
-  const documentsRoot =
-    windowsCandidates.find((candidate) => existsSync(candidate)) ?? windowsCandidates[0] ?? homeDocumentsRoot;
-
-  return path.join(documentsRoot, "FriendMaker", "recovery-sessions");
+  // Store active recovery checkpoints in local app data (never OneDrive-synced Documents).
+  return path.join(os.homedir(), ".friend-maker", "recovery-sessions");
 }
 
 const defaultRecoverySessionsRoot = resolveDefaultRecoverySessionsRoot();
@@ -99,6 +97,7 @@ export interface StartWebServerOptions {
   appDataRoot?: string;
   recoverySessionsRoot?: string;
   toolingPaths?: ToolingConfig;
+  onActiveWorkChanged?: (active: boolean) => void;
 }
 
 export interface WebServerHandle {
@@ -106,6 +105,9 @@ export interface WebServerHandle {
   host: string;
   port: number;
   url: string;
+  hasActiveWork: () => boolean;
+  handleSystemSuspend: () => Promise<void>;
+  handleSystemResume: () => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -115,6 +117,7 @@ interface WebRuntimeConfig {
   staticRoot: string;
   firmwareRoot: string;
   refreshFirmwareRoot?: (() => Promise<string>) | undefined;
+  onActiveWorkChanged?: ((active: boolean) => void) | undefined;
   toolingManager: FirmwareToolingManager;
   windowsSerialDriverManager: WindowsSerialDriverManager;
   flashManager: FirmwareFlashManager;
@@ -127,11 +130,124 @@ let webRuntime: WebRuntimeConfig = {
   staticRoot: defaultStaticRoot,
   firmwareRoot: defaultFirmwareRoot,
   refreshFirmwareRoot: undefined,
+  onActiveWorkChanged: undefined,
   toolingManager: new FirmwareToolingManager({ appDataRoot: defaultAppDataRoot }),
   windowsSerialDriverManager: new WindowsSerialDriverManager(defaultWindowsDriverRoot),
   flashManager: null as unknown as FirmwareFlashManager,
   recoverySessions: new RecoverySessionStore(defaultRecoverySessionsRoot),
 };
+
+interface StoredGeneratedPlan {
+  planId: string;
+  commands: string[];
+  resumePlan: ResumePlan;
+  checkpoints?: CommandCheckpoint[] | undefined;
+  plannerStats?: PlannerStats | undefined;
+  createdAt: number;
+}
+
+const MAX_STORED_PLANS = 8;
+const COMMANDS_PREVIEW_LINE_LIMIT = 200;
+const EXECUTION_SSE_THROTTLE_MS = 100;
+const SSE_KEEPALIVE_INTERVAL_MS = 15_000;
+
+const generatedPlanStore = new Map<string, StoredGeneratedPlan>();
+const sseClients = new Set<ServerResponse>();
+let sseKeepaliveTimer: NodeJS.Timeout | null = null;
+let lastExecutionSsePushAt = 0;
+let executionSseTrailingTimer: NodeJS.Timeout | null = null;
+let executionStartReserved = false;
+
+function storeGeneratedPlan(input: Omit<StoredGeneratedPlan, "planId" | "createdAt">): StoredGeneratedPlan {
+  const planId = `plan-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`;
+  const entry: StoredGeneratedPlan = {
+    planId,
+    commands: input.commands,
+    resumePlan: input.resumePlan,
+    ...(input.checkpoints ? { checkpoints: input.checkpoints } : {}),
+    ...(input.plannerStats ? { plannerStats: input.plannerStats } : {}),
+    createdAt: Date.now(),
+  };
+
+  generatedPlanStore.set(planId, entry);
+  while (generatedPlanStore.size > MAX_STORED_PLANS) {
+    const oldestKey = generatedPlanStore.keys().next().value;
+    if (!oldestKey) {
+      break;
+    }
+    generatedPlanStore.delete(oldestKey);
+  }
+
+  return entry;
+}
+
+function broadcastSseEvent(event: string, data: Record<string, unknown>): void {
+  if (sseClients.size === 0) {
+    return;
+  }
+
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const client of sseClients) {
+    if (client.writableEnded || client.destroyed) {
+      sseClients.delete(client);
+      continue;
+    }
+    try {
+      client.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function broadcastExecutionSnapshot(immediate = false): void {
+  if (sseClients.size === 0) {
+    return;
+  }
+
+  const now = Date.now();
+  if (immediate || now - lastExecutionSsePushAt >= EXECUTION_SSE_THROTTLE_MS) {
+    if (executionSseTrailingTimer) {
+      clearTimeout(executionSseTrailingTimer);
+      executionSseTrailingTimer = null;
+    }
+    lastExecutionSsePushAt = now;
+    broadcastSseEvent("execution.status", {
+      execution: snapshotManagedExecution(),
+      session: serialSessionManager.snapshot(),
+    });
+    return;
+  }
+
+  if (!executionSseTrailingTimer) {
+    const delayMs = Math.max(10, EXECUTION_SSE_THROTTLE_MS - (now - lastExecutionSsePushAt));
+    executionSseTrailingTimer = setTimeout(() => {
+      executionSseTrailingTimer = null;
+      lastExecutionSsePushAt = Date.now();
+      broadcastSseEvent("execution.status", {
+        execution: snapshotManagedExecution(),
+        session: serialSessionManager.snapshot(),
+      });
+    }, delayMs);
+  }
+}
+
+function hasAnyActiveWork(): boolean {
+  const flashRunning = webRuntime.flashManager?.getStatus().status === "running";
+  return isManagedExecutionActive(managedExecution.status) || flashRunning;
+}
+
+function notifyActiveWorkState(): void {
+  webRuntime.onActiveWorkChanged?.(hasAnyActiveWork());
+}
+
+serialSessionManager.onSessionUpdate((snapshot) => {
+  broadcastSseEvent("session.status", { session: snapshot });
+});
+
+serialSessionManager.onDeviceEvent((line) => {
+  broadcastSseEvent("controller.line", { line });
+});
 
 function resolveDefaultFirmwareRoot(): string {
   const fallback = path.join(repoRoot, "firmware", "esp32");
@@ -226,6 +342,8 @@ interface ManagedExecution {
   totalCommands: number;
   completedCommands: number;
   currentCommand: string | null;
+  lineOffset: number;
+  totalLineCount: number;
   lines: string[];
   startedAt: number | null;
   finishedAt: number | null;
@@ -233,6 +351,7 @@ interface ManagedExecution {
   sender: SenderControls | null;
   progressMap: number[] | null;
   recoverySession: RecoverySessionRecord | null;
+  supervisorState: SupervisorSnapshot | null;
   completionPromise: Promise<void> | null;
 }
 
@@ -248,6 +367,8 @@ function createEmptyExecution(): ManagedExecution {
     totalCommands: 0,
     completedCommands: 0,
     currentCommand: null,
+    lineOffset: 0,
+    totalLineCount: 0,
     lines: [],
     startedAt: null,
     finishedAt: null,
@@ -255,6 +376,7 @@ function createEmptyExecution(): ManagedExecution {
     sender: null,
     progressMap: null,
     recoverySession: null,
+    supervisorState: null,
     completionPromise: null,
   };
 }
@@ -300,31 +422,144 @@ export async function refreshFirmwareRootForFlash(): Promise<string> {
   return firmwareRoot;
 }
 
+export function createSupervisedRecoveryPrefixBuilder(input: {
+  batchCommands: string[];
+  originalCommands: string[];
+  resumePlan: ResumePlan;
+  progressMap?: number[] | null;
+  initialCompletedCommands?: number;
+  initialTailIndex?: number;
+}): (completedCommandCount: number) => RecoveryPrefixResult {
+  const {
+    batchCommands,
+    originalCommands,
+    resumePlan,
+    progressMap = null,
+    initialCompletedCommands = 0,
+    initialTailIndex = 0,
+  } = input;
+
+  return (batchCompletedCount: number): RecoveryPrefixResult => {
+    if (batchCompletedCount >= batchCommands.length) {
+      return { prefixCommands: [], resumeCommandIndex: batchCommands.length };
+    }
+
+    const originalCompletedCount = progressMap
+      ? batchCompletedCount > 0
+        ? (progressMap[Math.min(batchCompletedCount - 1, progressMap.length - 1)] ??
+            initialCompletedCommands)
+        : initialCompletedCommands
+      : batchCompletedCount;
+
+    try {
+      const recovery =
+        resumePlan.checkpoints && resumePlan.checkpoints.length > 0
+          ? createCommandLevelResumePlan({
+              commands: originalCommands,
+              resumePlan,
+              completedCommands: originalCompletedCount,
+            })
+          : buildRecoveryExecutionPlan({
+              commands: originalCommands,
+              resumePlan,
+              completedCommands: originalCompletedCount,
+            });
+      const origResumeIndex = recovery.resumedCheckpoint
+        ? recovery.resumedCheckpoint.commandIndex
+        : recovery.resumeSegment.bodyStartCommandIndex;
+      const origTailLength = Math.max(0, originalCommands.length - origResumeIndex);
+      const recoveryPrefixLength = Math.max(0, recovery.commands.length - origTailLength);
+      const recoveryPrefix = recovery.commands.slice(0, recoveryPrefixLength);
+
+      if (!progressMap) {
+        return {
+          prefixCommands: recoveryPrefix,
+          resumeCommandIndex: origResumeIndex,
+        };
+      }
+
+      const initialTailLength = Math.max(0, originalCommands.length - initialTailIndex);
+      const initialPrefixLength = Math.max(0, batchCommands.length - initialTailLength);
+      if (origResumeIndex >= initialTailIndex) {
+        return {
+          prefixCommands: recoveryPrefix,
+          resumeCommandIndex: initialPrefixLength + (origResumeIndex - initialTailIndex),
+        };
+      }
+
+      return {
+        prefixCommands: [
+          ...recoveryPrefix,
+          ...originalCommands.slice(origResumeIndex, initialTailIndex),
+        ],
+        resumeCommandIndex: initialPrefixLength,
+      };
+    } catch {
+      return { prefixCommands: [], resumeCommandIndex: batchCompletedCount };
+    }
+  };
+}
+
 export class ManagedSerialSessionSender implements SenderControls {
   private paused = false;
   private stopped = false;
   private interruptAckWait: (() => void) | null = null;
+  private activeSupervisor: TransportSupervisor | null = null;
 
-  constructor(private readonly sessionManager: SerialSessionManager) {}
+  constructor(
+    private readonly sessionManager: SerialSessionManager,
+    private readonly supervisorOptions: TransportSupervisorOptions = {},
+  ) {}
 
   pause(): void {
     this.paused = true;
+    if (this.activeSupervisor) {
+      this.activeSupervisor.pause();
+      return;
+    }
+    void this.sessionManager.pauseActive?.().catch(() => undefined);
   }
 
   resume(): void {
     this.paused = false;
+    if (this.activeSupervisor) {
+      this.activeSupervisor.resume();
+      return;
+    }
+    void this.sessionManager.resumeActive?.().catch(() => undefined);
   }
 
   stop(): void {
-    this.requestStop();
+    this.requestStop(false);
   }
 
   forceStop(): void {
-    this.requestStop();
+    this.requestStop(true);
   }
 
-  private requestStop(): void {
+  private requestStop(forceDisconnect: boolean): void {
     this.stopped = true;
+    if (this.activeSupervisor) {
+      if (forceDisconnect) {
+        this.activeSupervisor.forceStop();
+        void this.sessionManager.disconnect({ force: true }).catch(() => undefined);
+      } else {
+        this.activeSupervisor.stop();
+      }
+      return;
+    }
+
+    if (!forceDisconnect && typeof this.sessionManager.abortActive === "function") {
+      const activeSession = this.sessionManager.getActiveSession?.();
+      if (activeSession?.protocolVersion === 2 && activeSession.isConnected) {
+        void this.sessionManager.abortActive().finally(() => {
+          this.interruptAckWait?.();
+          this.interruptAckWait = null;
+        });
+        return;
+      }
+    }
+
     this.interruptAckWait?.();
     this.interruptAckWait = null;
     void this.sessionManager.disconnect({ force: true }).catch(() => {
@@ -341,10 +576,57 @@ export class ManagedSerialSessionSender implements SenderControls {
       retries: number;
       onProgress?: (progress: { index: number; total: number; command: string }) => Promise<void> | void;
       onDeviceLine?: (line: string) => void;
+      onStateChange?: (snapshot: SupervisorSnapshot) => void;
+      buildRecoveryPrefix?: (completedCommandCount: number) => Promise<RecoveryPrefixResult> | RecoveryPrefixResult;
     },
   ): Promise<void> {
     this.paused = false;
     this.stopped = false;
+
+    if (typeof this.sessionManager.runSupervisedOperation === "function") {
+      const supervisor = new TransportSupervisor(this.supervisorOptions);
+      this.activeSupervisor = supervisor;
+      try {
+        await this.sessionManager.runSupervisedOperation(
+          supervisor,
+          async ({ existingSession, sessionOptions, notifyUpdate }) => {
+            if (this.stopped) {
+              throw new Error("Execution stopped.");
+            }
+            if (this.paused) {
+              supervisor.pause();
+            }
+            await supervisor.send(commands, {
+              path: options.path,
+              baudRate: options.baudRate,
+              ackTimeoutMs: options.ackTimeoutMs,
+              retries: options.retries,
+              existingSession,
+              sessionOptions: {
+                ...sessionOptions,
+                ...this.supervisorOptions.sessionOptions,
+              },
+              ...(options.onProgress ? { onProgress: options.onProgress } : {}),
+              ...(options.onDeviceLine ? { onDeviceLine: options.onDeviceLine } : {}),
+              ...(options.buildRecoveryPrefix
+                ? { buildRecoveryPrefix: options.buildRecoveryPrefix }
+                : {}),
+              onStateChange: (snap) => {
+                notifyUpdate();
+                options.onStateChange?.(snap);
+              },
+            });
+            return {
+              result: undefined,
+              session: supervisor.detachSession(),
+            };
+          },
+        );
+      } finally {
+        this.activeSupervisor = null;
+      }
+      return;
+    }
 
     await this.sessionManager.send(commands, {
       path: options.path,
@@ -770,6 +1052,11 @@ class FirmwareFlashManager {
     }
 
     void this.runFlash(environment, selectedPortPath);
+    notifyActiveWorkState();
+    broadcastSseEvent("flash.status", {
+      flash: this.getStatus(),
+      session: serialSessionManager.snapshot(),
+    });
     return this.getStatus();
   }
 
@@ -1076,15 +1363,17 @@ class FirmwareFlashManager {
 
     if (status === "completed") {
       this.appendLine("INFO firmware flash completed");
-      return;
-    }
-
-    if (status === "cancelled") {
+    } else if (status === "cancelled") {
       this.appendLine("WARN firmware flash cancelled");
-      return;
+    } else {
+      this.appendLine("ERR firmware flash failed");
     }
 
-    this.appendLine("ERR firmware flash failed");
+    notifyActiveWorkState();
+    broadcastSseEvent("flash.status", {
+      flash: this.getStatus(),
+      session: serialSessionManager.snapshot(),
+    });
   }
 
   private appendLine(line: string): void {
@@ -1096,6 +1385,10 @@ class FirmwareFlashManager {
     }
 
     this.state.lineOffset = this.state.totalLineCount - this.state.lines.length;
+    broadcastSseEvent("flash.status", {
+      flash: this.getStatus(),
+      session: serialSessionManager.snapshot(),
+    });
   }
 
   private clearTimeoutTimer(): void {
@@ -1208,11 +1501,19 @@ function isManagedExecutionActive(status: ExecutionStatus): boolean {
 }
 
 function appendManagedExecutionLine(execution: ManagedExecution, line: string): void {
+  execution.totalLineCount += 1;
   execution.lines.push(line);
 
   if (execution.lines.length > 400) {
     execution.lines.splice(0, execution.lines.length - 400);
   }
+
+  execution.lineOffset = execution.totalLineCount - execution.lines.length;
+  broadcastSseEvent("execution.log", {
+    id: execution.id,
+    seq: execution.totalLineCount,
+    line,
+  });
 }
 
 function getManagedExecutionRecoverySummary(
@@ -1236,9 +1537,12 @@ function snapshotManagedExecution(execution: ManagedExecution = managedExecution
     startedAt: execution.startedAt,
     finishedAt: execution.finishedAt,
     error: execution.error,
+    lineOffset: execution.lineOffset,
+    totalLineCount: execution.totalLineCount,
     lines: execution.lines,
     recoverySessionId: execution.recoverySession?.jobId ?? null,
     recoverySession: getManagedExecutionRecoverySummary(execution),
+    supervisor: execution.supervisorState,
   };
 }
 
@@ -1251,7 +1555,7 @@ async function updateRecoverySessionProgress(
   }
 
   applyRecoveryProgress(execution.recoverySession, completedCommands);
-  await webRuntime.recoverySessions.writeSession(execution.recoverySession);
+  await webRuntime.recoverySessions.scheduleProgressWrite(execution.recoverySession);
 }
 
 async function updateRecoverySessionStatus(
@@ -1264,7 +1568,7 @@ async function updateRecoverySessionStatus(
   }
 
   applyRecoveryStatus(execution.recoverySession, status, error);
-  await webRuntime.recoverySessions.writeSession(execution.recoverySession);
+  await webRuntime.recoverySessions.flushSession(execution.recoverySession);
 }
 
 function resolveRecoveryTerminalStatus(execution: ManagedExecution): "recoverable" | "completed" {
@@ -1324,6 +1628,8 @@ async function handleGenerate(request: IncomingMessage, response: ServerResponse
     inputDelay?: number;
     buttonPressDuration?: number;
     recenterStrategy?: "off" | "time-saving";
+    turbo?: TurboOptions;
+    compact?: boolean;
   };
 
   if (!body.imageDataUrl) {
@@ -1366,6 +1672,9 @@ async function handleGenerate(request: IncomingMessage, response: ServerResponse
       body.buttonPressDuration,
       baseProfile.buttonPressDuration,
     ),
+    ...(body.turbo && typeof body.turbo === "object"
+      ? { turbo: { ...baseProfile.turbo, ...body.turbo } }
+      : {}),
   };
   assertSupportedBrushSelection(profile.brushShape, profile.brushSize);
   const drawingMask = await loadDrawingTemplateMask(template.id, profile.canvasWidth, profile.canvasHeight);
@@ -1384,7 +1693,17 @@ async function handleGenerate(request: IncomingMessage, response: ServerResponse
     },
   );
 
+  const storedPlan = storeGeneratedPlan({
+    commands: plan.commands,
+    resumePlan: plan.resumePlan,
+    ...(plan.checkpoints ? { checkpoints: plan.checkpoints } : {}),
+    ...(plan.plannerStats ? { plannerStats: plan.plannerStats } : {}),
+  });
+  const compactMode = body.compact === true;
+  const commandsPreview = plan.commands.slice(0, COMMANDS_PREVIEW_LINE_LIMIT);
+
   json(response, 200, {
+    planId: storedPlan.planId,
     profile: {
       profileName: profile.profileName,
       canvasWidth: profile.canvasWidth,
@@ -1407,6 +1726,7 @@ async function handleGenerate(request: IncomingMessage, response: ServerResponse
       buttonPressDuration: profile.buttonPressDuration,
       homeDuration: profile.homeDuration,
       recenterStrategy: body.recenterStrategy === "time-saving" ? "time-saving" : "off",
+      ...(profile.turbo ? { turbo: profile.turbo } : {}),
     },
     stats: {
       usedColorIndexes: plan.usedColorIndexes,
@@ -1416,11 +1736,66 @@ async function handleGenerate(request: IncomingMessage, response: ServerResponse
       estimatedRuntimeLabel: formatDuration(plan.estimatedRuntimeMs),
       imageBounds: plan.imageBounds,
       pathStats: plan.pathStats,
+      ...(plan.plannerStats ? { plannerStats: plan.plannerStats } : {}),
+      checkpointsCount: plan.checkpoints?.length ?? 0,
     },
     previewDataUrl: `data:image/png;base64,${plan.previewPng.toString("base64")}`,
-    commands: plan.commands,
-    resumePlan: plan.resumePlan,
+    commandsPreview,
+    commandsTruncated: plan.commands.length > COMMANDS_PREVIEW_LINE_LIMIT,
+    ...(compactMode ? {} : { commands: plan.commands, resumePlan: plan.resumePlan }),
   });
+}
+
+function handlePlanCommands(url: URL, response: ServerResponse): void {
+  const match = /^\/api\/plans\/([^/]+)\/commands$/u.exec(url.pathname);
+  const planId = match?.[1] ? decodeURIComponent(match[1]) : "";
+  const storedPlan = planId ? generatedPlanStore.get(planId) : undefined;
+
+  if (!storedPlan) {
+    json(response, 404, { error: "Generated plan not found or expired." });
+    return;
+  }
+
+  if (url.searchParams.get("format") === "json") {
+    json(response, 200, {
+      planId: storedPlan.planId,
+      commandCount: storedPlan.commands.length,
+      commands: storedPlan.commands,
+    });
+    return;
+  }
+
+  response.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+  response.end(`${storedPlan.commands.join("\n")}\n`);
+}
+
+function handleSseEvents(request: IncomingMessage, response: ServerResponse): void {
+  response.writeHead(200, {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-cache, no-transform",
+    connection: "keep-alive",
+    "x-accel-buffering": "no",
+  });
+  response.flushHeaders?.();
+  sseClients.add(response);
+
+  // Immediately hydrate client with current snapshots.
+  response.write(
+    `event: init\ndata: ${JSON.stringify({
+      execution: snapshotManagedExecution(),
+      session: serialSessionManager.snapshot(),
+      flash: webRuntime.flashManager.getStatus(),
+    })}\n\n`,
+  );
+
+  const cleanup = () => {
+    sseClients.delete(response);
+  };
+
+  request.on("close", cleanup);
+  request.on("error", cleanup);
+  response.on("close", cleanup);
+  response.on("error", cleanup);
 }
 
 function handleDrawingTemplates(response: ServerResponse): void {
@@ -1520,6 +1895,10 @@ async function runManagedExecution(
     retries?: number;
     ackDelayMs?: number;
     errorAtCommand?: number;
+    originalCommands?: string[];
+    resumePlan?: ResumePlan;
+    initialCompletedCommands?: number;
+    initialTailIndex?: number;
   },
 ): Promise<void> {
   const ackTimeoutMs = normalizeAckTimeoutMs(body.ackTimeoutMs);
@@ -1548,15 +1927,58 @@ async function runManagedExecution(
         `INFO port=${body.portPath} baud=${body.baudRate ?? 115200}`,
       );
 
+      const effectiveResumePlan = body.resumePlan ?? execution.recoverySession?.resumePlan;
+      const effectiveOriginalCommands = body.originalCommands ?? body.commands;
+      const buildRecoveryPrefix = effectiveResumePlan
+        ? createSupervisedRecoveryPrefixBuilder({
+            batchCommands: body.commands,
+            originalCommands: effectiveOriginalCommands,
+            resumePlan: effectiveResumePlan,
+            progressMap: execution.progressMap,
+            ...(body.initialCompletedCommands !== undefined
+              ? { initialCompletedCommands: body.initialCompletedCommands }
+              : {}),
+            ...(body.initialTailIndex !== undefined
+              ? { initialTailIndex: body.initialTailIndex }
+              : {}),
+          })
+        : undefined;
+
       await sender.send(body.commands, {
         path: body.portPath,
         baudRate: body.baudRate ?? 115200,
         ackTimeoutMs,
         retries,
+        ...(buildRecoveryPrefix ? { buildRecoveryPrefix } : {}),
+        onStateChange: (snap) => {
+          const previousState = execution.supervisorState?.state ?? null;
+          execution.supervisorState = snap;
+          if (snap.portPath) {
+            execution.portPath = snap.portPath;
+          }
+          if (
+            snap.state !== previousState &&
+            (snap.state === "RECONNECTING" ||
+              snap.state === "RESYNCING" ||
+              snap.state === "FAILED")
+          ) {
+            appendManagedExecutionLine(
+              execution,
+              `WARN supervisor=${snap.state.toLowerCase()} port=${snap.portPath ?? "-"} reconnects=${snap.totalReconnects}${snap.lastError ? ` reason=${snap.lastError}` : ""}`,
+            );
+          }
+          broadcastSseEvent("supervisor.status", {
+            executionId: execution.id,
+            supervisor: snap,
+            session: serialSessionManager.snapshot(),
+          });
+          broadcastExecutionSnapshot(false);
+        },
         onProgress: async ({ index, command }: ExecutionProgressUpdate) => {
           const mappedCompletedCommands = execution.progressMap?.[index - 1] ?? index;
           execution.completedCommands = mappedCompletedCommands;
           execution.currentCommand = command;
+          broadcastExecutionSnapshot(false);
           await updateRecoverySessionProgress(execution, mappedCompletedCommands);
         },
         onDeviceLine: (line) => {
@@ -1575,6 +1997,7 @@ async function runManagedExecution(
           const mappedCompletedCommands = execution.progressMap?.[index - 1] ?? index;
           execution.completedCommands = mappedCompletedCommands;
           execution.currentCommand = command;
+          broadcastExecutionSnapshot(false);
           await updateRecoverySessionProgress(execution, mappedCompletedCommands);
         },
         onDeviceLine: (line) => {
@@ -1623,6 +2046,8 @@ async function runManagedExecution(
   } finally {
     execution.finishedAt = Date.now();
     execution.sender = null;
+    notifyActiveWorkState();
+    broadcastExecutionSnapshot(true);
   }
 }
 
@@ -1638,6 +2063,9 @@ async function startManagedExecution(body: {
   progressMap?: number[];
   totalCommands?: number;
   initialCompletedCommands?: number;
+  initialTailIndex?: number;
+  originalCommands?: string[];
+  resumePlan?: ResumePlan;
   recoverySession?: RecoverySessionRecord | null;
 }): Promise<Record<string, unknown>> {
   if (!Array.isArray(body.commands) || body.commands.length === 0) {
@@ -1675,13 +2103,18 @@ async function startManagedExecution(body: {
     startedAt: Date.now(),
     finishedAt: null,
     error: null,
+    lineOffset: 0,
+    totalLineCount: 0,
     sender,
     progressMap: body.progressMap ?? null,
     recoverySession: body.recoverySession ?? null,
+    supervisorState: null,
     completionPromise: null,
   };
 
   managedExecution = execution;
+  notifyActiveWorkState();
+  broadcastExecutionSnapshot(true);
 
   const completionPromise = runManagedExecution(
     execution,
@@ -1694,6 +2127,10 @@ async function startManagedExecution(body: {
       retries: body.retries,
       ackDelayMs: body.ackDelayMs,
       errorAtCommand: body.errorAtCommand,
+      originalCommands: body.originalCommands,
+      resumePlan: body.resumePlan,
+      initialCompletedCommands: body.initialCompletedCommands,
+      initialTailIndex: body.initialTailIndex,
     }) as {
       commands: string[];
       target: ExecutionTarget;
@@ -1703,6 +2140,10 @@ async function startManagedExecution(body: {
       retries?: number;
       ackDelayMs?: number;
       errorAtCommand?: number;
+      originalCommands?: string[];
+      resumePlan?: ResumePlan;
+      initialCompletedCommands?: number;
+      initialTailIndex?: number;
     },
   );
   execution.completionPromise = completionPromise;
@@ -1895,6 +2336,7 @@ async function handleExecutionStart(
   response: ServerResponse,
 ): Promise<void> {
   const body = (await readJsonBody(request)) as {
+    planId?: string;
     commands?: string[];
     target?: ExecutionTarget;
     portPath?: string;
@@ -1908,13 +2350,27 @@ async function handleExecutionStart(
     profileSummary?: ExecutionStartProfileSummary;
   };
 
+  if (executionStartReserved || isManagedExecutionActive(managedExecution.status)) {
+    json(response, 400, {
+      error: "A drawing execution is already running.",
+      session: serialSessionManager.snapshot(),
+    });
+    return;
+  }
+
+  executionStartReserved = true;
+
   try {
-    if (!Array.isArray(body.commands) || body.commands.length === 0) {
-      throw new Error("Missing commands.");
+    const storedPlan = typeof body.planId === "string" ? generatedPlanStore.get(body.planId) : undefined;
+    if (body.planId && !storedPlan) {
+      throw new Error("Generated plan not found or expired. Please regenerate commands.");
     }
 
-    if (isManagedExecutionActive(managedExecution.status)) {
-      throw new Error("A drawing execution is already running.");
+    const commands = storedPlan ? storedPlan.commands : body.commands;
+    const resumePlan = storedPlan ? storedPlan.resumePlan : body.resumePlan;
+
+    if (!Array.isArray(commands) || commands.length === 0) {
+      throw new Error("Missing commands.");
     }
 
     const target: ExecutionTarget = body.target === "simulate" ? "simulate" : "serial";
@@ -1931,10 +2387,10 @@ async function handleExecutionStart(
     );
 
     const recoverySession =
-      body.resumePlan && typeof body.resumePlan === "object"
+      resumePlan && typeof resumePlan === "object"
         ? await webRuntime.recoverySessions.createSession({
-            commands: body.commands,
-            resumePlan: body.resumePlan,
+            commands,
+            resumePlan,
             sourceLabel:
               typeof body.sourceLabel === "string" && body.sourceLabel.trim().length > 0
                 ? body.sourceLabel.trim()
@@ -1952,7 +2408,7 @@ async function handleExecutionStart(
       success: true,
       execution: await startManagedExecution(
         withDefined({
-          commands: body.commands,
+          commands,
           target,
           ...(portPath ? { portPath } : {}),
           baudRate: body.baudRate,
@@ -1960,8 +2416,10 @@ async function handleExecutionStart(
           retries: body.retries,
           ackDelayMs: body.ackDelayMs,
           errorAtCommand: body.errorAtCommand,
-          totalCommands: body.commands.length,
+          totalCommands: commands.length,
           initialCompletedCommands: 0,
+          originalCommands: commands,
+          ...(resumePlan ? { resumePlan } : {}),
           recoverySession,
         }) as {
           commands: string[];
@@ -1975,6 +2433,8 @@ async function handleExecutionStart(
           progressMap?: number[];
           totalCommands?: number;
           initialCompletedCommands?: number;
+          originalCommands?: string[];
+          resumePlan?: ResumePlan;
           recoverySession?: RecoverySessionRecord | null;
         },
       ),
@@ -1984,6 +2444,8 @@ async function handleExecutionStart(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     json(response, 400, { error: message, session: serialSessionManager.snapshot() });
+  } finally {
+    executionStartReserved = false;
   }
 }
 
@@ -2029,6 +2491,7 @@ async function updateManagedExecutionState(
   if (recoveryStatus) {
     await updateRecoverySessionStatus(managedExecution, recoveryStatus);
   }
+  broadcastExecutionSnapshot(true);
   return snapshotManagedExecution();
 }
 
@@ -2104,6 +2567,8 @@ async function handleExecutionReset(response: ServerResponse): Promise<void> {
     }
 
     resetManagedExecutionState();
+    notifyActiveWorkState();
+    broadcastExecutionSnapshot(true);
     json(response, 200, {
       success: true,
       execution: snapshotManagedExecution(),
@@ -2133,11 +2598,17 @@ async function handleRecoveryResume(
     portPath?: string;
   };
 
-  try {
-    if (isManagedExecutionActive(managedExecution.status)) {
-      throw new Error("A drawing execution is already running.");
-    }
+  if (executionStartReserved || isManagedExecutionActive(managedExecution.status)) {
+    json(response, 400, {
+      error: "A drawing execution is already running.",
+      session: serialSessionManager.snapshot(),
+    });
+    return;
+  }
 
+  executionStartReserved = true;
+
+  try {
     if (!body.sessionId) {
       throw new Error("Missing sessionId.");
     }
@@ -2156,15 +2627,26 @@ async function handleRecoveryResume(
       recoverySession.profileSummary.brushSize,
     );
     const commands = await webRuntime.recoverySessions.loadCommands(body.sessionId);
-    const recoveryPlan = buildRecoveryExecutionPlan({
-      commands,
-      resumePlan: recoverySession.resumePlan,
-      completedCommands: recoverySession.completedCommands,
-    });
+    const recoveryPlan =
+      recoverySession.resumePlan.checkpoints && recoverySession.resumePlan.checkpoints.length > 0
+        ? createCommandLevelResumePlan({
+            commands,
+            resumePlan: recoverySession.resumePlan,
+            completedCommands: recoverySession.completedCommands,
+          })
+        : buildRecoveryExecutionPlan({
+            commands,
+            resumePlan: recoverySession.resumePlan,
+            completedCommands: recoverySession.completedCommands,
+          });
 
     applyRecoveryProgress(recoverySession, recoveryPlan.resumedFromCompletedCommands);
     applyRecoveryStatus(recoverySession, "running");
-    await webRuntime.recoverySessions.writeSession(recoverySession);
+    await webRuntime.recoverySessions.flushSession(recoverySession);
+
+    const initialTailIndex = recoveryPlan.resumedCheckpoint
+      ? recoveryPlan.resumedCheckpoint.commandIndex
+      : recoveryPlan.resumeSegment.bodyStartCommandIndex;
 
     json(response, 200, {
       success: true,
@@ -2178,6 +2660,9 @@ async function handleRecoveryResume(
         progressMap: recoveryPlan.progressMap,
         totalCommands: recoverySession.totalCommands,
         initialCompletedCommands: recoverySession.completedCommands,
+        initialTailIndex,
+        originalCommands: commands,
+        resumePlan: recoverySession.resumePlan,
         recoverySession,
       }),
       recoverySession: summarizeRecoverySession(recoverySession),
@@ -2186,6 +2671,8 @@ async function handleRecoveryResume(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     json(response, 400, { error: message, session: serialSessionManager.snapshot() });
+  } finally {
+    executionStartReserved = false;
   }
 }
 
@@ -2283,6 +2770,16 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       await serveStaticAsset(response, url.pathname.slice(1), {
         headOnly: request.method === "HEAD",
       });
+      return;
+    }
+
+    if (request.method === "GET" && url.pathname === "/api/events") {
+      handleSseEvents(request, response);
+      return;
+    }
+
+    if (request.method === "GET" && /^\/api\/plans\/[^/]+\/commands$/u.test(url.pathname)) {
+      handlePlanCommands(url, response);
       return;
     }
 
@@ -2443,6 +2940,7 @@ export async function startWebServer(
       staticRoot: options.staticRoot ?? defaultStaticRoot,
       firmwareRoot: options.firmwareRoot ?? defaultFirmwareRoot,
       refreshFirmwareRoot: options.refreshFirmwareRoot,
+      onActiveWorkChanged: options.onActiveWorkChanged,
       toolingManager: new FirmwareToolingManager({
         appDataRoot: options.appDataRoot ?? defaultAppDataRoot,
         ...(options.toolingPaths ? { initialConfig: options.toolingPaths } : {}),
@@ -2460,6 +2958,27 @@ export async function startWebServer(
 
     server = createServer(handleRequest);
     const activeServer = server;
+    // Disable Node's default 5-minute requestTimeout so SSE streams and long timing benchmarks never abort mid-flight.
+    activeServer.requestTimeout = 0;
+    activeServer.keepAliveTimeout = 65_000;
+
+    if (sseKeepaliveTimer) {
+      clearInterval(sseKeepaliveTimer);
+    }
+    sseKeepaliveTimer = setInterval(() => {
+      for (const client of sseClients) {
+        if (client.writableEnded || client.destroyed) {
+          sseClients.delete(client);
+          continue;
+        }
+        try {
+          client.write(": keepalive\n\n");
+        } catch {
+          sseClients.delete(client);
+        }
+      }
+    }, SSE_KEEPALIVE_INTERVAL_MS);
+    sseKeepaliveTimer.unref?.();
 
     await new Promise<void>((resolve, reject) => {
       const handleError = (error: Error): void => {
@@ -2478,11 +2997,38 @@ export async function startWebServer(
     webRuntime.port = actualPort;
     let closed = false;
 
+    const handleSystemSuspend = async (): Promise<void> => {
+      if (managedExecution.status === "running" && managedExecution.sender) {
+        managedExecution.sender.pause();
+        managedExecution.status = "paused";
+        appendManagedExecutionLine(managedExecution, "WARN system suspend detected; drawing paused");
+        await updateRecoverySessionStatus(managedExecution, "paused").catch(() => undefined);
+        broadcastExecutionSnapshot(true);
+      } else if (managedExecution.recoverySession) {
+        await webRuntime.recoverySessions.flushSession(managedExecution.recoverySession).catch(() => undefined);
+      }
+      broadcastSseEvent("system.suspend", { at: Date.now() });
+    };
+
+    const handleSystemResume = async (): Promise<void> => {
+      const activeSession = serialSessionManager.getActiveSession();
+      if (activeSession?.isConnected && activeSession.protocolVersion === 2) {
+        void activeSession.ping().catch(() => undefined);
+      }
+      broadcastSseEvent("system.resume", {
+        at: Date.now(),
+        session: serialSessionManager.snapshot(),
+      });
+    };
+
     return {
       server: activeServer,
       host: webRuntime.host,
       port: actualPort,
       url: `http://${webRuntime.host}:${actualPort}`,
+      hasActiveWork: hasAnyActiveWork,
+      handleSystemSuspend,
+      handleSystemResume,
       close: async () => {
         if (closed) {
           return;
@@ -2491,9 +3037,41 @@ export async function startWebServer(
         closed = true;
 
         try {
+          if (sseKeepaliveTimer) {
+            clearInterval(sseKeepaliveTimer);
+            sseKeepaliveTimer = null;
+          }
+          if (executionSseTrailingTimer) {
+            clearTimeout(executionSseTrailingTimer);
+            executionSseTrailingTimer = null;
+          }
+          for (const client of sseClients) {
+            try {
+              client.end();
+            } catch {
+              // Ignore closed sockets during shutdown.
+            }
+          }
+          sseClients.clear();
+
+          if (managedExecution.sender && isManagedExecutionActive(managedExecution.status)) {
+            managedExecution.status = "stopping";
+            managedExecution.sender.stop();
+            await Promise.race([
+              managedExecution.completionPromise?.catch(() => undefined),
+              new Promise((resolve) => setTimeout(resolve, 1_500)),
+            ]);
+          }
+          if (managedExecution.recoverySession) {
+            await webRuntime.recoverySessions
+              .flushSession(managedExecution.recoverySession)
+              .catch(() => undefined);
+          }
+
           await webRuntime.flashManager.shutdown();
           await serialSessionManager.disconnect({ force: true }).catch(() => undefined);
           resetManagedExecutionState();
+          notifyActiveWorkState();
           await new Promise<void>((resolve, reject) => {
             activeServer.close((error) => {
               if (error) {
