@@ -190,6 +190,63 @@ static void testStrictParser() {
   assert(!parseCanonicalCommand("POLY R0", 7, cmd, err));
   assert(!parseCanonicalCommand("POLY X5", 7, cmd, err));
 
+  // FILL (bare defaults, 3-arg, 4-arg boundaries, and strict rejection)
+  assert(parseCanonicalCommand("FILL", 4, cmd, err) &&
+         cmd.kind == CommandKind::Fill && cmd.a == 650 && cmd.b == 600 &&
+         cmd.c == 650 && !cmd.flag);
+  assert(parseCanonicalCommand("FILL 500 800 450", 16, cmd, err) &&
+         cmd.kind == CommandKind::Fill && cmd.a == 500 && cmd.b == 800 &&
+         cmd.c == 450 && !cmd.flag);
+  assert(parseCanonicalCommand("FILL 700 1200 700 1", 19, cmd, err) &&
+         cmd.kind == CommandKind::Fill && cmd.a == 700 && cmd.b == 1200 &&
+         cmd.c == 700 && cmd.flag);
+  assert(parseCanonicalCommand("FILL 100 100 100 0", 18, cmd, err) &&
+         cmd.kind == CommandKind::Fill && cmd.a == 100 && cmd.b == 100 &&
+         cmd.c == 100 && !cmd.flag);
+  assert(parseCanonicalCommand("FILL 3000 5000 3000 1", 21, cmd, err) &&
+         cmd.kind == CommandKind::Fill && cmd.a == 3000 && cmd.b == 5000 &&
+         cmd.c == 3000 && cmd.flag);
+  assert(!parseCanonicalCommand("FILL 99 600 650", 15, cmd, err));
+  assert(!parseCanonicalCommand("FILL 3001 600 650", 17, cmd, err));
+  assert(!parseCanonicalCommand("FILL 650 99 650", 15, cmd, err));
+  assert(!parseCanonicalCommand("FILL 650 5001 650", 17, cmd, err));
+  assert(!parseCanonicalCommand("FILL 650 600 99", 15, cmd, err));
+  assert(!parseCanonicalCommand("FILL 650 600 3001", 17, cmd, err));
+  assert(!parseCanonicalCommand("FILL 650 600 650 2", 18, cmd, err));
+  assert(!parseCanonicalCommand("FILL 650 600", 12, cmd, err));
+  assert(!parseCanonicalCommand("FILL 650", 8, cmd, err));
+  assert(!parseCanonicalCommand("FILL abc 600 650", 16, cmd, err));
+  assert(!parseCanonicalCommand("FILL 650 600 650 0 1", 20, cmd, err));
+
+  // FILL inside v2 COBS+CRC16 wire frame round-trip
+  {
+    const char *fillCmd = "FILL 650 600 650 1";
+    uint8_t wire[1026] = {};
+    const size_t wireLen = proto_v2::encodeWireFrame(
+        proto_v2::FrameType::Cmd,
+        0x12345678u,
+        99u,
+        16u,
+        reinterpret_cast<const uint8_t *>(fillCmd),
+        static_cast<uint16_t>(strlen(fillCmd)),
+        wire,
+        sizeof(wire));
+    assert(wireLen > 4);
+    proto_v2::CobsFrameDecoder dec;
+    proto_v2::Frame frame;
+    bool ok = false;
+    bool ferr = false;
+    for (size_t i = 0; i < wireLen; ++i) {
+      if (dec.feed(wire[i], frame, ferr)) ok = true;
+      assert(!ferr);
+    }
+    assert(ok && frame.type == proto_v2::FrameType::Cmd && frame.seq == 99u);
+    assert(parseCanonicalCommand(
+               reinterpret_cast<const char *>(frame.payload), frame.payloadLen, cmd, err) &&
+           cmd.kind == CommandKind::Fill && cmd.a == 650 && cmd.b == 600 &&
+           cmd.c == 650 && cmd.flag);
+  }
+
   // T clamping [16..1000] and [24..500]
   assert(parseCanonicalCommand("T 10 1500 10 900", 16, cmd, err) &&
          cmd.kind == CommandKind::Timing && cmd.a == 16 && cmd.b == 1000 &&

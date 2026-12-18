@@ -369,3 +369,98 @@ test("Legacy v1 serial link survives 50% interleaved ANSI ESP-IDF logs glued to 
   assert.equal(fw.device.getSnapshot().drawCount, 14);
   assert.ok(logs.some((line) => line.includes("BT_HCI")));
 });
+
+test("Protocol v2 + TransportSupervisor executes atomic FILL 4-connected BFS flood fill (including Slot 8 BC/PC reuse) with 0 pixel diff under injected CRC/drop faults", async () => {
+  // 1. Pre-fill full 32x32 canvas with Red via Slot 8 (BC 8 0 11 = #fe2500),
+  //    then REUSE Slot 8 for Blue (BC 8 3 2 = #004ac0) to draw a closed 10x10 contour and FILL inside Red,
+  //    then REUSE Slot 7 (PC 7 #12ab34) to draw a nested 4x4 contour and FILL inside Blue!
+  const commands = [
+    "T 24 21 40 45",
+    "BC 8 0 11",
+    "FILL",
+    "BC 8 3 2",
+    "M 6 6",
+    "POLY R9 D9 L9 U9",
+    "M 4 4",
+    "FILL 650 600 650 1",
+    "PC 7 #12AB34",
+    "M -1 -1",
+    "POLY R3 D3 L3 U3",
+    "M 1 1",
+    "FILL",
+  ];
+
+  const golden = new SimulatedDevice({
+    canvasWidth: 32,
+    canvasHeight: 32,
+    enableCanvasBounds: true,
+    initialCursor: { x: 0, y: 0 },
+    initialBrushSize: 1,
+    initialBrushShape: "square",
+  });
+  for (const cmd of commands) {
+    assert.equal(golden.executeRawCommand(cmd).ok, true, `Golden failed on ${cmd}`);
+  }
+  const goldenColorFb = golden.getColorFramebuffer();
+  let redCount = 0;
+  let blueCount = 0;
+  let greenCount = 0;
+  for (const hex of goldenColorFb) {
+    if (hex === "#fe2500") redCount += 1;
+    else if (hex === "#004ac0") blueCount += 1;
+    else if (hex === "#12ab34") greenCount += 1;
+  }
+  // Nested 4x4 green = 16 px inside 10x10 blue (100 - 16 = 84 px) inside 32x32 red (1024 - 100 = 924 px)
+  assert.equal(greenCount, 16);
+  assert.equal(blueCount, 84);
+  assert.equal(redCount, 32 * 32 - 100);
+  assert.equal(golden.getSnapshot().fillCount, 3);
+
+  // 2. Run the exact same Slot-8/Slot-7 reuse FILL sequence through VirtualEsp32Firmware v2 under heavy faults!
+  const fw = new VirtualEsp32Firmware(
+    {
+      canvasWidth: 32,
+      canvasHeight: 32,
+      enableCanvasBounds: true,
+      initialCursor: { x: 0, y: 0 },
+      initialBrushSize: 1,
+      initialBrushShape: "square",
+    },
+    {
+      seed: 424242,
+      txBitFlipRate: 0.1,
+      rxBitFlipRate: 0.1,
+      dropAckRate: 0.15,
+      dropExecRate: 0.1,
+      commandExecDelayMs: 2,
+    },
+  );
+  const hub = new VirtualUsbHub(fw, "COM15");
+  const supervisor = new TransportSupervisor({
+    listPorts: hub.listPorts,
+    reconnectGraceMs: 8_000,
+    reconnectBackoffBaseMs: 20,
+    sessionOptions: {
+      portFactory: hub.createPortFactory(),
+      controlLineSettleMs: 1,
+      resetDetectWindowMs: 5,
+      postBootSettleMs: 1,
+      baudSwitchSettleMs: 5,
+      ackResendMs: 40,
+      heartbeatIntervalMs: 80,
+      livenessTimeoutMs: 1_200,
+    },
+  });
+
+  await supervisor.send(commands, {
+    path: "COM15",
+    baudRate: 115200,
+    ackTimeoutMs: 5_000,
+    retries: 6,
+  });
+  await supervisor.close();
+
+  assert.equal(fw.device.getSnapshot().fillCount, 3);
+  const diff = fw.device.compareColorFramebuffer(goldenColorFb);
+  assert.equal(diff.mismatchedPixels, 0, "Fault-injected v2 Slot-8 reuse FILL must achieve 0 pixel diff");
+});

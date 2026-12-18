@@ -12,6 +12,8 @@ import {
 import { parseSequencedFrame, type SequencedFrame } from "../protocol/sequencing.js";
 import {
   DEFAULT_SAFE_INPUT_TIMING,
+  estimateFillCommandDurationMs,
+  parseFillCommand,
   parseInputConfigCommand,
   parseTimingCommand,
   type InputTiming,
@@ -259,6 +261,7 @@ export interface SimulatedDeviceOptions {
   initialCursor?: { x: number; y: number };
   initialBrushSize?: BrushSize;
   initialBrushShape?: BrushShape;
+  brushPickerRemembersSelection?: boolean;
   clockMode?: "virtual" | "realtime";
 }
 
@@ -273,6 +276,7 @@ export interface SimulatedDeviceSnapshot {
   y: number;
   colorIndex: number;
   drawCount: number;
+  fillCount: number;
   brushSize: BrushSize;
   brushShape: BrushShape;
   paused: boolean;
@@ -290,6 +294,7 @@ interface SimulatedDeviceState {
   y: number;
   colorIndex: number;
   drawCount: number;
+  fillCount: number;
   brushSize: BrushSize;
   brushShape: BrushShape;
   paused: boolean;
@@ -301,10 +306,11 @@ interface SimulatedDeviceState {
   btReady: boolean;
   slotColors: string[];
   basicPaletteState: BasicPaletteTimingState;
-  // Track brush menu navigation state (`X`, `X`, optional `M`, `A`, `A`, `A`) for automatic virtual brush updates
+  // Track brush menu navigation state (`X`, `X`, optional `M`/DPAD, `A`, `A`, `A`) for automatic virtual brush updates
   menuPhase: "canvas" | "menu_x1" | "brush_picker" | "brush_confirm_1" | "brush_confirm_2";
   brushCol: number;
   brushRow: number;
+  hasSelectedBrushInPicker: boolean;
 }
 
 interface SequencedDeviceState {
@@ -320,8 +326,10 @@ export class SimulatedDevice {
   private readonly canvasWidth: number;
   private readonly canvasHeight: number;
   private readonly enableCanvasBounds: boolean;
+  private readonly brushPickerRemembersSelection: boolean;
   private readonly clockMode: "virtual" | "realtime";
   private readonly framebuffer: Int16Array;
+  private readonly colorFramebuffer: Array<string | null>;
   private state: SimulatedDeviceState;
   private sequenceState: SequencedDeviceState = {
     sessionId: null,
@@ -334,8 +342,10 @@ export class SimulatedDevice {
     this.canvasWidth = options.canvasWidth ?? 256;
     this.canvasHeight = options.canvasHeight ?? 256;
     this.enableCanvasBounds = options.enableCanvasBounds ?? false;
+    this.brushPickerRemembersSelection = options.brushPickerRemembersSelection ?? true;
     this.clockMode = options.clockMode ?? "virtual";
     this.framebuffer = new Int16Array(this.canvasWidth * this.canvasHeight).fill(-1);
+    this.colorFramebuffer = new Array<string | null>(this.canvasWidth * this.canvasHeight).fill(null);
 
     const initialBrushSize = options.initialBrushSize ?? 7;
     const initialBrushShape = options.initialBrushShape ?? "round";
@@ -347,6 +357,7 @@ export class SimulatedDevice {
       y: options.initialCursor?.y ?? 0,
       colorIndex: 0,
       drawCount: 0,
+      fillCount: 0,
       brushSize: initialBrushSize,
       brushShape: initialBrushShape,
       paused: false,
@@ -361,6 +372,7 @@ export class SimulatedDevice {
       menuPhase: "canvas",
       brushCol: initialCol,
       brushRow: initialRow,
+      hasSelectedBrushInPicker: false,
     };
   }
 
@@ -370,6 +382,7 @@ export class SimulatedDevice {
       y: this.state.y,
       colorIndex: this.state.colorIndex,
       drawCount: this.state.drawCount,
+      fillCount: this.state.fillCount,
       brushSize: this.state.brushSize,
       brushShape: this.state.brushShape,
       paused: this.state.paused,
@@ -387,6 +400,10 @@ export class SimulatedDevice {
     return this.framebuffer.slice();
   }
 
+  getColorFramebuffer(): Array<string | null> {
+    return this.colorFramebuffer.slice();
+  }
+
   compareFramebuffer(expected: Int16Array): { mismatchedPixels: number; totalPixels: number } {
     const totalPixels = Math.min(this.framebuffer.length, expected.length);
     let mismatchedPixels = Math.abs(this.framebuffer.length - expected.length);
@@ -396,6 +413,28 @@ export class SimulatedDevice {
       }
     }
     return { mismatchedPixels, totalPixels: Math.max(this.framebuffer.length, expected.length) };
+  }
+
+  compareColorFramebuffer(
+    expected: ReadonlyArray<string | null>,
+  ): { mismatchedPixels: number; totalPixels: number } {
+    const totalPixels = Math.min(this.colorFramebuffer.length, expected.length);
+    let mismatchedPixels = Math.abs(this.colorFramebuffer.length - expected.length);
+    for (let index = 0; index < totalPixels; index += 1) {
+      const actualHex = (this.colorFramebuffer[index] ?? "#ffffff").toLowerCase();
+      const expectedHex = (expected[index] ?? "#ffffff").toLowerCase();
+      if (actualHex !== expectedHex) {
+        mismatchedPixels += 1;
+      }
+    }
+    return {
+      mismatchedPixels,
+      totalPixels: Math.max(this.colorFramebuffer.length, expected.length),
+    };
+  }
+
+  private getActiveColorHex(): string {
+    return (this.state.slotColors[this.state.colorIndex] ?? "#000000").toLowerCase();
   }
 
   setCursor(x: number, y: number): void {
@@ -441,6 +480,7 @@ export class SimulatedDevice {
     const half = Math.floor(this.state.brushSize / 2);
     const radiusSq = (this.state.brushSize / 2) ** 2;
     const colorValue = this.state.colorIndex;
+    const colorHex = this.getActiveColorHex();
 
     for (let dy = -half; dy <= half; dy += 1) {
       const py = cy + dy;
@@ -455,9 +495,83 @@ export class SimulatedDevice {
         if (this.state.brushShape === "round" && dx * dx + dy * dy > radiusSq) {
           continue;
         }
-        this.framebuffer[py * this.canvasWidth + px] = colorValue;
+        const idx = py * this.canvasWidth + px;
+        this.framebuffer[idx] = colorValue;
+        this.colorFramebuffer[idx] = colorHex;
       }
     }
+  }
+
+  private floodFillAt(cx: number, cy: number): number {
+    if (cx < 0 || cx >= this.canvasWidth || cy < 0 || cy >= this.canvasHeight) {
+      return 0;
+    }
+
+    const startIdx = cy * this.canvasWidth + cx;
+    const fillHex = this.getActiveColorHex();
+    const fillSlot = this.state.colorIndex;
+    // Physical Switch blank canvas is white (#ffffff), matching rasterizeCommandsToCanvas().
+    const targetVisualHex = this.colorFramebuffer[startIdx] ?? "#ffffff";
+    if (targetVisualHex === fillHex) {
+      return 0;
+    }
+
+    const queue = new Int32Array(this.canvasWidth * this.canvasHeight);
+    let head = 0;
+    let tail = 0;
+    this.colorFramebuffer[startIdx] = fillHex;
+    this.framebuffer[startIdx] = fillSlot;
+    queue[tail] = startIdx;
+    tail += 1;
+
+    let filled = 0;
+    while (head < tail) {
+      const idx = queue[head]!;
+      head += 1;
+      filled += 1;
+
+      const x = idx % this.canvasWidth;
+      const y = (idx - x) / this.canvasWidth;
+
+      if (x > 0) {
+        const left = idx - 1;
+        if ((this.colorFramebuffer[left] ?? "#ffffff") === targetVisualHex) {
+          this.colorFramebuffer[left] = fillHex;
+          this.framebuffer[left] = fillSlot;
+          queue[tail] = left;
+          tail += 1;
+        }
+      }
+      if (x + 1 < this.canvasWidth) {
+        const right = idx + 1;
+        if ((this.colorFramebuffer[right] ?? "#ffffff") === targetVisualHex) {
+          this.colorFramebuffer[right] = fillHex;
+          this.framebuffer[right] = fillSlot;
+          queue[tail] = right;
+          tail += 1;
+        }
+      }
+      if (y > 0) {
+        const up = idx - this.canvasWidth;
+        if ((this.colorFramebuffer[up] ?? "#ffffff") === targetVisualHex) {
+          this.colorFramebuffer[up] = fillHex;
+          this.framebuffer[up] = fillSlot;
+          queue[tail] = up;
+          tail += 1;
+        }
+      }
+      if (y + 1 < this.canvasHeight) {
+        const down = idx + this.canvasWidth;
+        if ((this.colorFramebuffer[down] ?? "#ffffff") === targetVisualHex) {
+          this.colorFramebuffer[down] = fillHex;
+          this.framebuffer[down] = fillSlot;
+          queue[tail] = down;
+          tail += 1;
+        }
+      }
+    }
+
+    return filled;
   }
 
   private stepBrushMenuButton(button: string): void {
@@ -466,10 +580,31 @@ export class SimulatedDevice {
         this.state.menuPhase = "menu_x1";
       } else if (this.state.menuPhase === "menu_x1") {
         this.state.menuPhase = "brush_picker";
-        this.state.brushCol = 2;
-        this.state.brushRow = 0;
+        if (!this.brushPickerRemembersSelection || !this.state.hasSelectedBrushInPicker) {
+          this.state.brushCol = 2;
+          this.state.brushRow = 0;
+        }
       }
       return;
+    }
+
+    if (this.state.menuPhase === "brush_picker") {
+      if (button === "UP" || button === "DUP") {
+        this.state.brushRow = Math.max(0, this.state.brushRow - 1);
+        return;
+      }
+      if (button === "DOWN" || button === "DDOWN") {
+        this.state.brushRow = Math.min(1, this.state.brushRow + 1);
+        return;
+      }
+      if (button === "LEFT" || button === "DLEFT") {
+        this.state.brushCol = Math.max(0, this.state.brushCol - 1);
+        return;
+      }
+      if (button === "RIGHT" || button === "DRIGHT") {
+        this.state.brushCol = Math.min(BRUSH_SIZES_BY_COL.length - 1, this.state.brushCol + 1);
+        return;
+      }
     }
 
     if (button === "A") {
@@ -481,6 +616,7 @@ export class SimulatedDevice {
         this.state.menuPhase = "canvas";
         this.state.brushSize = BRUSH_SIZES_BY_COL[this.state.brushCol] ?? 1;
         this.state.brushShape = this.state.brushRow === 1 ? "square" : "round";
+        this.state.hasSelectedBrushInPicker = true;
       }
       return;
     }
@@ -584,7 +720,7 @@ export class SimulatedDevice {
 
     if (trimmed === "HELLO") {
       lines.push(
-        "OK PROTO=2 MAX_BAUD=921600 WINDOW=16 QUEUE=64 CAPS=COBS,CRC16,POLY,FAST_PALETTE,QUIET,OOB_CTRL,DIAG,HOLD_STEP,BT_PROFILE",
+        "OK PROTO=2 MAX_BAUD=921600 WINDOW=16 QUEUE=64 CAPS=COBS,CRC16,POLY,FILL,FAST_PALETTE,QUIET,OOB_CTRL,DIAG,HOLD_STEP,BT_PROFILE",
       );
       return { ok: true, lines, simulatedDurationMs: 0 };
     }
@@ -705,6 +841,24 @@ export class SimulatedDevice {
       this.state.simulatedTimeMs += stepMs;
       this.state.totalCommandsExecuted += 1;
       return { ok: true, lines, simulatedDurationMs: stepMs };
+    }
+
+    if (trimmed === "FILL" || trimmed.startsWith("FILL ")) {
+      const parsedFill = parseFillCommand(trimmed);
+      if (!parsedFill) {
+        return { ok: false, error: "invalid fill", lines, simulatedDurationMs: 0 };
+      }
+
+      const filledPixels = this.floodFillAt(this.state.x, this.state.y);
+      const durationMs = estimateFillCommandDurationMs(parsedFill, this.state.timing);
+      this.state.drawCount += 1;
+      this.state.fillCount += 1;
+      this.state.simulatedTimeMs += durationMs;
+      this.state.totalCommandsExecuted += 1;
+      lines.push(
+        `INFO action=fill x=${this.state.x} y=${this.state.y} color=${this.state.colorIndex} filled=${filledPixels} switch_ms=${parsedFill.switchSettleMs} fill_ms=${parsedFill.fillSettleMs} return_ms=${parsedFill.returnSettleMs} submenu=${parsedFill.useSubmenu ? 1 : 0}`,
+      );
+      return { ok: true, lines, simulatedDurationMs: durationMs };
     }
 
     if (trimmed.startsWith("M ")) {
@@ -894,6 +1048,9 @@ export class SimulatedDevice {
       const parsed = parseTapCommand(trimmed);
       if (!parsed) {
         return { ok: false, error: "invalid tap", lines, simulatedDurationMs: 0 };
+      }
+      for (let i = 0; i < parsed.count; i += 1) {
+        this.stepBrushMenuButton(parsed.button);
       }
       const durationMs = parsed.count * stepMs;
       this.state.simulatedTimeMs += durationMs;

@@ -48,7 +48,9 @@ import {
 } from "../protocol/sequencing.js";
 import {
   DEFAULT_SAFE_INPUT_TIMING,
+  estimateFillCommandDurationMs,
   isControllerInputReportFailure,
+  parseFillCommand,
   parseInputConfigCommand,
   parseTimingCommand,
   type InputTiming,
@@ -587,6 +589,16 @@ export function getAckTimeoutForCommand(
 
   if (trimmed === "H") {
     return Math.max(baseTimeoutMs, 1_000 + timing.homeMs * 2 + timing.inputDelayMs);
+  }
+
+  if (trimmed === "FILL" || trimmed.startsWith("FILL ")) {
+    const parsedFill = parseFillCommand(trimmed);
+    if (!parsedFill) {
+      return Math.max(baseTimeoutMs, 10_000);
+    }
+
+    const durationMs = estimateFillCommandDurationMs(parsedFill, timing);
+    return Math.max(baseTimeoutMs, proportionalTimeout(durationMs));
   }
 
   if (trimmed === "BT RESET" || trimmed === "BT RESET LAST-PEER") {
@@ -1280,6 +1292,14 @@ export class SerialCommandSession {
 
   get lastExecutedSeq(): number {
     return this.execSeq;
+  }
+
+  get deviceCapabilities(): ReadonlySet<string> {
+    return this.capabilities?.caps ?? new Set<string>();
+  }
+
+  hasCapability(capability: string): boolean {
+    return this.capabilities?.caps.has(capability.toUpperCase()) ?? false;
   }
 
   get lastAckedSeq(): number {

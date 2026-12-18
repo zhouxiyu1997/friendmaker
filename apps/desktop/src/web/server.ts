@@ -48,6 +48,7 @@ import {
 import { SimulatedAckSender } from "../simulator/sender.js";
 import type {
   CommandCheckpoint,
+  ContourFillMode,
   PlannerStats,
   ResumePlan,
   SenderControls,
@@ -1628,6 +1629,8 @@ async function handleGenerate(request: IncomingMessage, response: ServerResponse
     inputDelay?: number;
     buttonPressDuration?: number;
     recenterStrategy?: "off" | "time-saving";
+    contourFill?: ContourFillMode;
+    brushPickerRemembersSelection?: boolean;
     turbo?: TurboOptions;
     compact?: boolean;
   };
@@ -1663,6 +1666,26 @@ async function handleGenerate(request: IncomingMessage, response: ServerResponse
     return;
   }
 
+  const normalizedContourFill: ContourFillMode | undefined =
+    body.contourFill === "off" ||
+    body.contourFill === "background" ||
+    body.contourFill === "hybrid"
+      ? body.contourFill
+      : undefined;
+  const mergedTurbo: TurboOptions | undefined =
+    (body.turbo && typeof body.turbo === "object") ||
+    normalizedContourFill !== undefined ||
+    typeof body.brushPickerRemembersSelection === "boolean"
+      ? {
+          ...baseProfile.turbo,
+          ...(body.turbo && typeof body.turbo === "object" ? body.turbo : {}),
+          ...(normalizedContourFill !== undefined ? { contourFill: normalizedContourFill } : {}),
+          ...(typeof body.brushPickerRemembersSelection === "boolean"
+            ? { brushPickerRemembersSelection: body.brushPickerRemembersSelection }
+            : {}),
+        }
+      : baseProfile.turbo;
+
   const profile = {
     ...baseProfile,
     brushSize: normalizeBrushSize(body.brushSize, baseProfile.brushSize),
@@ -1672,9 +1695,7 @@ async function handleGenerate(request: IncomingMessage, response: ServerResponse
       body.buttonPressDuration,
       baseProfile.buttonPressDuration,
     ),
-    ...(body.turbo && typeof body.turbo === "object"
-      ? { turbo: { ...baseProfile.turbo, ...body.turbo } }
-      : {}),
+    ...(mergedTurbo ? { turbo: mergedTurbo } : {}),
   };
   assertSupportedBrushSelection(profile.brushShape, profile.brushSize);
   const drawingMask = await loadDrawingTemplateMask(template.id, profile.canvasWidth, profile.canvasHeight);
@@ -1726,6 +1747,8 @@ async function handleGenerate(request: IncomingMessage, response: ServerResponse
       buttonPressDuration: profile.buttonPressDuration,
       homeDuration: profile.homeDuration,
       recenterStrategy: body.recenterStrategy === "time-saving" ? "time-saving" : "off",
+      contourFill: profile.turbo?.contourFill ?? "background",
+      brushPickerRemembersSelection: profile.turbo?.brushPickerRemembersSelection ?? true,
       ...(profile.turbo ? { turbo: profile.turbo } : {}),
     },
     stats: {
@@ -1736,6 +1759,9 @@ async function handleGenerate(request: IncomingMessage, response: ServerResponse
       estimatedRuntimeLabel: formatDuration(plan.estimatedRuntimeMs),
       imageBounds: plan.imageBounds,
       pathStats: plan.pathStats,
+      fillCount: plan.plannerStats?.fillCount ?? 0,
+      backgroundPreFilled: plan.plannerStats?.backgroundPreFilled === true,
+      contourFillLayers: plan.plannerStats?.contourFillLayers ?? 0,
       ...(plan.plannerStats ? { plannerStats: plan.plannerStats } : {}),
       checkpointsCount: plan.checkpoints?.length ?? 0,
     },

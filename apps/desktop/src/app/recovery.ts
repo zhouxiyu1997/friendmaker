@@ -203,19 +203,25 @@ export function createCommandLevelResumePlan(input: {
     return buildRecoveryExecutionPlan(input);
   }
 
-  const brushCommands = serializeCommands(
-    buildBrushSwitchCommands(
-      {
-        brushSize: targetCheckpoint.brushSize,
-        brushShape: targetCheckpoint.brushShape,
-      },
-      {
-        ...(input.brushExitSettleMs !== undefined
-          ? { exitSettleMs: input.brushExitSettleMs }
-          : {}),
-      },
-    ),
+  const needsBrushSetup = !(
+    targetCheckpoint.brushSize === 7 && targetCheckpoint.brushShape === "round"
   );
+  const brushCommands = needsBrushSetup
+    ? serializeCommands(
+        buildBrushSwitchCommands(
+          {
+            brushSize: targetCheckpoint.brushSize,
+            brushShape: targetCheckpoint.brushShape,
+          },
+          {
+            assumePickerResetsToDefault: true,
+            ...(input.brushExitSettleMs !== undefined
+              ? { exitSettleMs: input.brushExitSettleMs }
+              : {}),
+          },
+        ),
+      )
+    : [];
   const colorCommands = stripLeadingBrushSetup(resumeSegment.resumePrefixCommands);
   const prefixCommands = [
     resumePlan.inputConfigCommand,

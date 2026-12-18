@@ -48,7 +48,20 @@ import {
   updateBasicPaletteTimingState,
 } from "../protocol/paletteTiming.js";
 import { serializeCommand, serializeCommands } from "../protocol/serializer.js";
-import type { InputTiming } from "../protocol/timing.js";
+import {
+  estimateFillCommandDurationMs,
+  type InputTiming,
+} from "../protocol/timing.js";
+import {
+  applyMaskToVisual,
+  applyMultiBrushStrokesToVisual,
+  buildProfileFillCommand,
+  buildVisualColorTable,
+  planContourFillColorLayer,
+  resolveFillPlannerOptions,
+  shouldUseBackgroundPreFill,
+  WHITE_VISUAL_ID,
+} from "./contourFill.js";
 import {
   decomposeColorMultiBrush,
   emitDirectedStrokesWithChaining,
@@ -934,6 +947,8 @@ function computePlannerStats(
     skippedWhitePixels: number;
     overpaintEnabled: boolean;
     multiBrushEnabled: boolean;
+    backgroundPreFilled?: boolean;
+    contourFillLayers?: number;
   },
 ): PlannerStats {
   let totalMoveSteps = 0;
@@ -941,6 +956,7 @@ function computePlannerStats(
   let polyCount = 0;
   let paletteConfigCount = 0;
   let colorSelectCount = 0;
+  let fillCount = 0;
 
   for (const cmd of commands) {
     switch (cmd.type) {
@@ -959,6 +975,9 @@ function computePlannerStats(
         break;
       case "draw":
         totalPaintSteps += 1;
+        break;
+      case "fill":
+        fillCount += 1;
         break;
       case "paletteConfig":
       case "basicPaletteConfig":
@@ -984,6 +1003,27 @@ function computePlannerStats(
     skippedWhitePixels: meta.skippedWhitePixels,
     overpaintEnabled: meta.overpaintEnabled,
     multiBrushEnabled: meta.multiBrushEnabled,
+    fillCount,
+    backgroundPreFilled: Boolean(meta.backgroundPreFilled),
+    contourFillLayers: meta.contourFillLayers ?? 0,
+  };
+}
+
+function buildProfileTiming(profile: DrawingProfile): InputTiming {
+  const fastPalette = Boolean(profile.turbo?.fastPalette);
+  return {
+    buttonPressMs: profile.buttonPressDuration,
+    inputDelayMs: profile.inputDelay,
+    homeMs: profile.homeDuration,
+    ...(fastPalette ? { menuPressMs: 40, menuInputDelayMs: 45, fastPalette: true } : {}),
+  };
+}
+
+function cloneRecenterPlanner(planner: RecenterPlanner): RecenterPlanner {
+  return {
+    ...planner,
+    center: { ...planner.center },
+    stats: { ...planner.stats },
   };
 }
 
@@ -994,6 +1034,8 @@ function generateTurboPlan(
   options: ScanlinePlanOptions,
 ): GeneratedScanlinePlan {
   const turbo = profile.turbo ?? {};
+  const fillOptions = resolveFillPlannerOptions(profile);
+  const brushPickerRemembers = fillOptions.brushPickerRemembersSelection;
   const multiBrushEnabled = Boolean(turbo.multiBrush) && profile.brushShape === "square";
   const fastPaletteEnabled = Boolean(turbo.fastPalette);
   const skipWhiteBackground =
@@ -1001,6 +1043,7 @@ function generateTurboPlan(
   const moveMode = resolveMoveMode(profile);
   const useChebyshev = moveMode === "diagonal";
   const brushExitSettleMs = turbo.brushExitSettleMs ?? BRUSH_PICKER_EXIT_SETTLE_MS;
+  const profileTiming = buildProfileTiming(profile);
 
   const commands: DrawCommand[] = [];
   const resumeSegments: ResumeSegment[] = [];
@@ -1008,6 +1051,8 @@ function generateTurboPlan(
   const recenterPlanner = createRecenterPlanner(profile, recenterStrategy);
   const brushesUsed = new Set<BrushSize>();
   let brushSwitchCount = 0;
+  let backgroundPreFilled = false;
+  let contourFillLayers = 0;
 
   const inputConfig = inputConfigCommand(
     profile.buttonPressDuration,
@@ -1047,7 +1092,10 @@ function generateTurboPlan(
   if (rawColors.length === 0) {
     // Preserve initial brush setup for empty canvases so command envelope stays consistent.
     commands.push(
-      ...buildBrushSwitchCommands(profile, { exitSettleMs: brushExitSettleMs }),
+      ...buildBrushSwitchCommands(profile, {
+        exitSettleMs: brushExitSettleMs,
+        assumePickerResetsToDefault: true,
+      }),
     );
     brushesUsed.add(profile.brushSize);
     brushSwitchCount += 1;
@@ -1063,6 +1111,8 @@ function generateTurboPlan(
         skippedWhitePixels: target.skippedWhitePixels,
         overpaintEnabled: true,
         multiBrushEnabled,
+        backgroundPreFilled: false,
+        contourFillLayers: 0,
       }),
       resumePlan: {
         inputConfigCommand: serializeCommand(inputConfig),
@@ -1077,13 +1127,22 @@ function generateTurboPlan(
   const avgBrushSwitchMs = estimateBrushSwitchDurationMs(
     { brushSize: 27, brushShape: "square" },
     stepMs,
-    { exitSettleMs: brushExitSettleMs },
+    {
+      from: { brushSize: 1, brushShape: "square" },
+      exitSettleMs: brushExitSettleMs,
+      assumePickerResetsToDefault: !brushPickerRemembers,
+    },
   );
   const switchPenaltySteps = Math.max(20, Math.ceil(avgBrushSwitchMs / stepMs));
 
+  const bgPreFillCandidate = shouldUseBackgroundPreFill(target, profile, {
+    contourFill: fillOptions.contourFill,
+    ...(options.hasDrawingMask !== undefined ? { hasDrawingMask: options.hasDrawingMask } : {}),
+  });
+
   const schedule = fastPaletteEnabled
     ? buildFastPaletteSchedule(rawColors, profile.colorMode, profile.startColorIndex)
-    : buildLegacyOrderedSchedule(rawColors, profile);
+    : buildLegacyOrderedSchedule(rawColors, profile, bgPreFillCandidate?.colorIndex);
 
   if (schedule.needsBasicPaletteReset) {
     commands.push(basicPaletteResetCommand());
@@ -1093,10 +1152,76 @@ function generateTurboPlan(
     schedule.entries.map((entry) => [entry.colorIndex, entry.painterRank]),
   );
 
+  const trackLiveVisual = fillOptions.contourFill === "hybrid";
+  const visualTable = trackLiveVisual || bgPreFillCandidate
+    ? buildVisualColorTable(target, profile)
+    : null;
+  const liveVisual = trackLiveVisual
+    ? new Int32Array(target.width * target.height).fill(WHITE_VISUAL_ID)
+    : null;
+  const treatCanvasEdgesAsWalls =
+    target.width === 256 && target.height === 256 && !options.hasDrawingMask;
+
   let currentBrush: BrushSize | null = null;
   let segmentIndex = 0;
+  let startEntryIndex = 0;
 
-  for (const entry of schedule.entries) {
+  // Tier 1: Global Background Pre-Fill (1 atomic FILL at startup cursor -> 0 moves!).
+  if (
+    bgPreFillCandidate &&
+    schedule.entries[0]?.colorIndex === bgPreFillCandidate.colorIndex
+  ) {
+    const bgEntry = schedule.entries[0]!;
+    if (bgEntry.activateCommands.length > 0) {
+      commands.push(...bgEntry.activateCommands);
+      if (!fastPaletteEnabled) {
+        commands.push(waitCommand(COLOR_SELECT_CANVAS_SETTLE_WAIT_MS));
+      }
+    }
+
+    const fillCmdIdx = commands.length;
+    checkpoints.push({
+      commandIndex: fillCmdIdx,
+      cursorX: current.x,
+      cursorY: current.y,
+      brushSize: 7,
+      brushShape: "round",
+      colorIndex: bgEntry.colorIndex,
+      activeSlot: bgEntry.slotIndex,
+    });
+    commands.push(buildProfileFillCommand(fillOptions));
+    backgroundPreFilled = true;
+
+    if (liveVisual && visualTable) {
+      const bgVisualId = visualTable.visualIdByColorIndex.get(bgEntry.colorIndex) ?? 1;
+      liveVisual.fill(bgVisualId);
+    }
+
+    const recoveryPrefix: DrawCommand[] = [
+      ...(schedule.needsBasicPaletteReset ? [basicPaletteResetCommand()] : []),
+      ...bgEntry.recoveryActivateCommands,
+    ];
+    resumeSegments.push({
+      segmentIndex,
+      label: buildResumeLabel(
+        profile,
+        segmentIndex,
+        bgEntry.colorHex,
+        profile.colorMode === "mono" ? null : bgEntry.slotIndex,
+      ),
+      colorHex: bgEntry.colorHex,
+      slotIndex: profile.colorMode === "mono" ? null : bgEntry.slotIndex,
+      resumePrefixCommands: serializeCommands(recoveryPrefix),
+      firstCanvasPosition: { ...current },
+      bodyStartCommandIndex: fillCmdIdx,
+      commandEndExclusive: commands.length,
+    });
+    segmentIndex += 1;
+    startEntryIndex = 1;
+  }
+
+  for (let ei = startEntryIndex; ei < schedule.entries.length; ei += 1) {
+    const entry = schedule.entries[ei]!;
     // Build required mask and Painter's Algorithm allowed mask (current + future colors).
     const reqMask = new Uint8Array(target.width * target.height);
     const allowMask = new Uint8Array(target.width * target.height);
@@ -1134,22 +1259,38 @@ function generateTurboPlan(
       }
     }
 
-    let firstCanvasPosition: CanvasPoint | null = null;
-    let firstPaintCommandIndex: number | null = null;
-    let firstLayerBrush: BrushSize = layers[0]!.brushSize;
+    const baseCommandOffset = commands.length;
+
+    // Candidate Plan A: Multi-Brush + Continuous POLY (with exact picker-memory tracking).
+    const planACommands: DrawCommand[] = [];
+    const planACheckpoints: CommandCheckpoint[] = [];
+    const planARecenter = cloneRecenterPlanner(recenterPlanner);
+    const planABrushesUsed = new Set<BrushSize>();
+    let planABrushSwitchCount = 0;
+    let planACursor: CanvasPoint = { ...current };
+    let planABrush: BrushSize | null = currentBrush;
+    let planAFirstCanvasPos: CanvasPoint | null = null;
+    let planAFirstPaintIdx: number | null = null;
+    const planAFirstLayerBrush: BrushSize = layers[0]!.brushSize;
     let isFirstStrokeOfColor = true;
 
     for (const layer of layers) {
-      if (currentBrush !== layer.brushSize) {
-        commands.push(
+      if (planABrush !== layer.brushSize) {
+        planACommands.push(
           ...buildBrushSwitchCommands(
             { brushSize: layer.brushSize, brushShape: profile.brushShape },
-            { exitSettleMs: brushExitSettleMs },
+            {
+              from: planABrush
+                ? { brushSize: planABrush, brushShape: profile.brushShape }
+                : null,
+              exitSettleMs: brushExitSettleMs,
+              assumePickerResetsToDefault: !brushPickerRemembers,
+            },
           ),
         );
-        currentBrush = layer.brushSize;
-        brushesUsed.add(layer.brushSize);
-        brushSwitchCount += 1;
+        planABrush = layer.brushSize;
+        planABrushesUsed.add(layer.brushSize);
+        planABrushSwitchCount += 1;
       }
 
       if (layer.brushSize === 1 && layer.b1Mask) {
@@ -1157,60 +1298,61 @@ function generateTurboPlan(
           layer.b1Mask,
           target.width,
           target.height,
-          current,
+          planACursor,
           useChebyshev,
         );
 
         for (const chain of chains) {
           const startPoint: CanvasPoint = { x: chain.startX, y: chain.startY };
-          if (!firstCanvasPosition) {
-            firstCanvasPosition = startPoint;
+          if (!planAFirstCanvasPos) {
+            planAFirstCanvasPos = startPoint;
           }
 
-          current = moveToCanvasPoint(commands, current, startPoint, recenterPlanner, {
+          planACursor = moveToCanvasPoint(planACommands, planACursor, startPoint, planARecenter, {
             allowRecenter: !isFirstStrokeOfColor || !didSelectColor,
             moveMode,
           });
           isFirstStrokeOfColor = false;
 
-          const paintIndex = commands.length;
-          firstPaintCommandIndex ??= paintIndex;
-          checkpoints.push({
+          const paintIndex = baseCommandOffset + planACommands.length;
+          planAFirstPaintIdx ??= paintIndex;
+          planACheckpoints.push({
             commandIndex: paintIndex,
-            cursorX: current.x,
-            cursorY: current.y,
+            cursorX: planACursor.x,
+            cursorY: planACursor.y,
             brushSize: layer.brushSize,
             brushShape: profile.brushShape,
             colorIndex: entry.colorIndex,
             activeSlot: entry.slotIndex,
           });
 
-          emitPolylineSegments(commands, chain.segments, profile);
-          current = { x: chain.endX, y: chain.endY };
+          emitPolylineSegments(planACommands, chain.segments, profile);
+          planACursor = { x: chain.endX, y: chain.endY };
         }
       } else if (layer.strokes && layer.strokes.length > 0) {
-        const orderedStrokes = orderStrokes2Opt(layer.strokes, current, useChebyshev);
-        if (!firstCanvasPosition && orderedStrokes[0]) {
-          firstCanvasPosition = { x: orderedStrokes[0].x0, y: orderedStrokes[0].y0 };
+        const orderedStrokes = orderStrokes2Opt(layer.strokes, planACursor, useChebyshev);
+        if (!planAFirstCanvasPos && orderedStrokes[0]) {
+          planAFirstCanvasPos = { x: orderedStrokes[0].x0, y: orderedStrokes[0].y0 };
         }
 
-        current = emitDirectedStrokesWithChaining(
-          commands,
+        planACursor = emitDirectedStrokesWithChaining(
+          planACommands,
           orderedStrokes,
-          current,
+          planACursor,
           profile,
           moveMode,
           (from, to, mode) => {
-            moveToCanvasPoint(commands, from, to, recenterPlanner, {
+            moveToCanvasPoint(planACommands, from, to, planARecenter, {
               allowRecenter: !isFirstStrokeOfColor || !didSelectColor,
               moveMode: mode,
             });
             isFirstStrokeOfColor = false;
           },
-          (startPos, _endPos, commandIdxBeforePaint) => {
-            firstPaintCommandIndex ??= commandIdxBeforePaint;
-            checkpoints.push({
-              commandIndex: commandIdxBeforePaint,
+          (startPos, _endPos, localCmdIdx) => {
+            const absIdx = baseCommandOffset + localCmdIdx;
+            planAFirstPaintIdx ??= absIdx;
+            planACheckpoints.push({
+              commandIndex: absIdx,
               cursorX: startPos.x,
               cursorY: startPos.y,
               brushSize: layer.brushSize,
@@ -1223,11 +1365,109 @@ function generateTurboPlan(
       }
     }
 
+    // Tier 2: Color-Layer Racing Hybrid Contour+Fill (Plan B vs Plan A).
+    let usePlanB = false;
+    let planB: ReturnType<typeof planContourFillColorLayer> = null;
+    const targetVisualId = visualTable?.visualIdByColorIndex.get(entry.colorIndex) ?? 1;
+
+    if (fillOptions.contourFill === "hybrid" && liveVisual) {
+      planB = planContourFillColorLayer({
+        entry: {
+          colorIndex: entry.colorIndex,
+          colorHex: entry.colorHex,
+          slotIndex: entry.slotIndex,
+        },
+        targetVisualId,
+        reqMask,
+        allowMask,
+        liveVisual,
+        width: target.width,
+        height: target.height,
+        startCursor: current,
+        startBrush: currentBrush,
+        profile,
+        timing: profileTiming,
+        fillOptions,
+        brushExitSettleMs,
+        switchPenaltySteps,
+        multiBrushEnabled,
+        moveMode,
+        useChebyshev,
+        treatCanvasEdgesAsWalls,
+        baseCommandOffset,
+      });
+
+      if (planB && planB.fillCount > 0) {
+        const planAMs = estimateRuntimeMs(planACommands, profile);
+        const planBMs = estimateRuntimeMs(planB.commands, profile);
+        if (planBMs < planAMs) {
+          usePlanB = true;
+        }
+      }
+    }
+
+    let firstCanvasPosition: CanvasPoint | null;
+    let firstPaintCommandIndex: number | null;
+    let firstLayerBrush: BrushSize | null;
+
+    if (usePlanB && planB) {
+      commands.push(...planB.commands);
+      checkpoints.push(...planB.checkpoints);
+      current = planB.endCursor;
+      currentBrush = planB.endBrush;
+      for (const b of planB.brushesUsed) {
+        brushesUsed.add(b);
+      }
+      brushSwitchCount += planB.brushSwitchCount;
+      contourFillLayers += 1;
+      firstCanvasPosition = planB.firstCanvasPosition;
+      firstPaintCommandIndex = planB.firstPaintCommandIndex;
+      firstLayerBrush = planB.firstLayerBrush;
+      if (liveVisual) {
+        liveVisual.set(planB.simulatedVisual);
+      }
+    } else {
+      commands.push(...planACommands);
+      checkpoints.push(...planACheckpoints);
+      recenterPlanner.stats = planARecenter.stats;
+      current = planACursor;
+      currentBrush = planABrush;
+      for (const b of planABrushesUsed) {
+        brushesUsed.add(b);
+      }
+      brushSwitchCount += planABrushSwitchCount;
+      firstCanvasPosition = planAFirstCanvasPos;
+      firstPaintCommandIndex = planAFirstPaintIdx;
+      firstLayerBrush = planAFirstLayerBrush;
+
+      if (liveVisual) {
+        for (const layer of layers) {
+          if (layer.brushSize === 1 && layer.b1Mask) {
+            applyMaskToVisual(liveVisual, layer.b1Mask, targetVisualId);
+          } else if (layer.strokes && layer.strokes.length > 0) {
+            applyMultiBrushStrokesToVisual(
+              liveVisual,
+              target.width,
+              target.height,
+              layer.strokes,
+              targetVisualId,
+            );
+          }
+        }
+      }
+    }
+
     if (firstCanvasPosition) {
-      const recoveryBrushCmds = buildBrushSwitchCommands(
-        { brushSize: firstLayerBrush, brushShape: profile.brushShape },
-        { exitSettleMs: brushExitSettleMs },
-      );
+      const recoveryBrushCmds =
+        firstLayerBrush !== null
+          ? buildBrushSwitchCommands(
+              { brushSize: firstLayerBrush, brushShape: profile.brushShape },
+              {
+                exitSettleMs: brushExitSettleMs,
+                assumePickerResetsToDefault: true,
+              },
+            )
+          : [];
       const recoveryPrefix: DrawCommand[] = [
         ...recoveryBrushCmds,
         ...(schedule.needsBasicPaletteReset ? [basicPaletteResetCommand()] : []),
@@ -1265,17 +1505,28 @@ function generateTurboPlan(
     }
   }
 
+  const strategy =
+    contourFillLayers > 0
+      ? "turbo-hybrid-contour-fill"
+      : backgroundPreFilled
+        ? "turbo-background-fill"
+        : multiBrushEnabled
+          ? "turbo-multi-brush"
+          : "turbo-polyline";
+
   return {
     commands,
     recenterStats: recenterPlanner.stats,
     checkpoints: dedupCheckpoints,
     plannerStats: computePlannerStats(commands, {
-      strategy: multiBrushEnabled ? "turbo-multi-brush" : "turbo-polyline",
+      strategy,
       brushesUsed,
       brushSwitchCount,
       skippedWhitePixels: target.skippedWhitePixels,
       overpaintEnabled: true,
       multiBrushEnabled,
+      backgroundPreFilled,
+      contourFillLayers,
     }),
     resumePlan: {
       inputConfigCommand: serializeCommand(inputConfig),
@@ -1289,8 +1540,15 @@ function generateTurboPlan(
 function buildLegacyOrderedSchedule(
   rawColors: ReadonlyArray<{ colorIndex: number; colorHex: string; pixelCount: number }>,
   profile: DrawingProfile,
+  preferredFirstColorIndex?: number,
 ) {
-  const sorted = [...rawColors].sort((a, b) => a.colorIndex - b.colorIndex);
+  const sorted = [...rawColors].sort((a, b) => {
+    if (preferredFirstColorIndex !== undefined) {
+      if (a.colorIndex === preferredFirstColorIndex) return -1;
+      if (b.colorIndex === preferredFirstColorIndex) return 1;
+    }
+    return a.colorIndex - b.colorIndex;
+  });
   if (profile.colorMode === "mono") {
     const primary = sorted[0]!;
     const activate = profile.startColorIndex === 0 ? [] : [colorCommand(profile.startColorIndex)];
@@ -1363,7 +1621,8 @@ export function generateScanlinePlan(
       profile.turbo.fastPalette ||
       profile.turbo.skipWhiteBackground ||
       profile.turbo.diagonalMove ||
-      profile.turbo.continuousHoldMove)
+      profile.turbo.continuousHoldMove ||
+      (profile.turbo.contourFill !== undefined && profile.turbo.contourFill !== "off"))
   ) {
     return generateTurboPlan(pixelMap, profile, recenterStrategy, options);
   }
@@ -1681,6 +1940,8 @@ export function estimateRuntimeMs(commands: DrawCommand[], profile: DrawingProfi
       case "draw":
       case "press":
         return total + timing.buttonPressMs + timing.inputDelayMs;
+      case "fill":
+        return total + estimateFillCommandDurationMs(command, timing);
       case "color":
         return total + estimateColorSelectDurationMs(command.index, timing, { fastPalette });
       case "paletteConfig": {

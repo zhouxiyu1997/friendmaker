@@ -363,6 +363,55 @@ bool SwitchController::drawPolyline(const PolySegment *segments, uint8_t count) 
   return transport_.releaseAll(inputDelayMs_);
 }
 
+bool SwitchController::executeBucketFill(
+    uint16_t switchSettleMs,
+    uint16_t fillSettleMs,
+    uint16_t returnSettleMs,
+    bool useSubmenu) {
+  if (!waitUntilReady()) {
+    return false;
+  }
+
+  // Hardware-safe atomic Bucket Fill sequence (never move cursor or open Y palette
+  // while Bucket is active, avoiding Switch 1/2 Bucket cursor/UI lag):
+  // 1. From canvas (active Brush [8] at seed): X -> LEFT (focus Bucket [7]) ->
+  //    optional X (submenu solid fill default (0,0)) -> A (select Bucket) -> settle.
+  if (!pressPaletteMenuButton(ControllerButton::X) ||
+      !pressPaletteMenuButton(ControllerButton::DpadLeft)) {
+    transport_.releaseAll(0);
+    return false;
+  }
+  if (useSubmenu && !pressPaletteMenuButton(ControllerButton::X)) {
+    transport_.releaseAll(0);
+    return false;
+  }
+  if (!pressPaletteMenuButton(ControllerButton::A) || !waitAbortableMs(switchSettleMs)) {
+    transport_.releaseAll(0);
+    return false;
+  }
+
+  // 2. Execute flood fill: reliable 100ms A tap -> wait fillSettleMs.
+  if (!waitUntilReady()) {
+    return false;
+  }
+  if (!transport_.pressButtonReliable(ControllerButton::A, FILL_ACTION_PRESS_MS, menuDelayMs_) ||
+      !waitAbortableMs(fillSettleMs)) {
+    transport_.releaseAll(0);
+    return false;
+  }
+
+  // 3. Immediately return to Brush [8]: X -> RIGHT -> A -> wait returnSettleMs.
+  if (!pressPaletteMenuButton(ControllerButton::X) ||
+      !pressPaletteMenuButton(ControllerButton::DpadRight) ||
+      !pressPaletteMenuButton(ControllerButton::A) ||
+      !waitAbortableMs(returnSettleMs)) {
+    transport_.releaseAll(0);
+    return false;
+  }
+
+  return true;
+}
+
 bool SwitchController::pressButton(ControllerButton button) {
   if (!waitUntilReady()) {
     return false;

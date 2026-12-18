@@ -335,7 +335,7 @@ export class VirtualEsp32Firmware {
       } else {
         this.emitToHost(
           Buffer.from(
-            "OK PROTO=2 MAX_BAUD=921600 WINDOW=16 QUEUE=64 CAPS=COBS,CRC16,POLY,FAST_PALETTE,QUIET,OOB_CTRL,DIAG,HOLD_STEP,BT_PROFILE\n",
+            "OK PROTO=2 MAX_BAUD=921600 WINDOW=16 QUEUE=64 CAPS=COBS,CRC16,POLY,FILL,FAST_PALETTE,QUIET,OOB_CTRL,DIAG,HOLD_STEP,BT_PROFILE\n",
             "utf8",
           ),
         );

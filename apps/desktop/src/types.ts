@@ -7,6 +7,7 @@ export type BrushSize = 1 | 3 | 7 | 13 | 19 | 27;
 export type BrushShape = "square" | "round";
 export type PolyDirection = "U" | "D" | "L" | "R" | "UR" | "UL" | "DR" | "DL";
 export type MoveMode = "discrete" | "diagonal" | "hold";
+export type ContourFillMode = "off" | "background" | "hybrid";
 
 export interface PolySegment {
   dir: PolyDirection;
@@ -20,6 +21,14 @@ export interface TurboOptions {
   diagonalMove?: boolean;
   continuousHoldMove?: boolean;
   brushExitSettleMs?: number;
+  contourFill?: ContourFillMode;
+  brushPickerRemembersSelection?: boolean;
+  fillSwitchSettleMs?: number;
+  fillActionSettleMs?: number;
+  fillReturnSettleMs?: number;
+  fillUseSubmenu?: boolean;
+  fillMinZonePixels?: number;
+  fillMinSeedClearance?: number;
 }
 
 export interface CommandCheckpoint {
@@ -44,6 +53,9 @@ export interface PlannerStats {
   skippedWhitePixels: number;
   overpaintEnabled: boolean;
   multiBrushEnabled: boolean;
+  fillCount?: number;
+  backgroundPreFilled?: boolean;
+  contourFillLayers?: number;
 }
 
 export interface RgbColor {

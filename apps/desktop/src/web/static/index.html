@@ -377,6 +377,25 @@
               </span>
             </label>
 
+            <div class="field-grid">
+              <label for="contour-fill-select">
+                <span>油漆桶填充模式</span>
+                <select id="contour-fill-select">
+                  <option value="off">关闭（纯笔刷）</option>
+                  <option value="background" selected>背景预填充（推荐）</option>
+                  <option value="hybrid">混合轮廓填充（极速）</option>
+                </select>
+              </label>
+            </div>
+
+            <label class="checkbox-card" for="brush-picker-memory-checkbox">
+              <input id="brush-picker-memory-checkbox" type="checkbox" checked />
+              <span class="checkbox-copy">
+                <strong>笔刷菜单记住上次选中的大小</strong>
+                <small>适配实机 Switch 笔刷页记忆行为，多笔刷切换时按上次位置相对移动。</small>
+              </span>
+            </label>
+
             <label class="checkbox-card recenter-card hidden" for="recenter-strategy-checkbox">
               <input id="recenter-strategy-checkbox" type="checkbox" />
               <span class="checkbox-copy">

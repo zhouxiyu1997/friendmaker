@@ -96,6 +96,14 @@ export const DEFAULT_TURBO_OPTIONS: Required<TurboOptions> = {
   diagonalMove: false,
   continuousHoldMove: false,
   brushExitSettleMs: 3_000,
+  contourFill: "background",
+  brushPickerRemembersSelection: true,
+  fillSwitchSettleMs: 650,
+  fillActionSettleMs: 600,
+  fillReturnSettleMs: 650,
+  fillUseSubmenu: false,
+  fillMinZonePixels: 350,
+  fillMinSeedClearance: 3,
 };
 
 export const DEFAULT_PROFILE: DrawingProfile = {

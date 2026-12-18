@@ -31,7 +31,7 @@ bool executeParsedCommand(
       if (infoOutput != nullptr) {
         infoOutput->println(
             "INFO proto=2 max_baud=921600 window=16 queue=64 "
-            "caps=COBS,CRC16,POLY,FAST_PALETTE,QUIET,OOB_CTRL,DIAG,HOLD_STEP,BT_PROFILE");
+            "caps=COBS,CRC16,POLY,FILL,FAST_PALETTE,QUIET,OOB_CTRL,DIAG,HOLD_STEP,BT_PROFILE");
       }
       return true;
 
@@ -219,6 +219,24 @@ bool executeParsedCommand(
       }
       if (infoOutput != nullptr) {
         infoOutput->printf("INFO action=poly segments=%u\n", static_cast<unsigned>(cmd.polyCount));
+      }
+      return true;
+
+    case CommandKind::Fill:
+      if (!controller.executeBucketFill(
+              static_cast<uint16_t>(cmd.a),
+              static_cast<uint16_t>(cmd.b),
+              static_cast<uint16_t>(cmd.c),
+              cmd.flag)) {
+        return failControllerInput(errorOut);
+      }
+      if (infoOutput != nullptr) {
+        infoOutput->printf(
+            "INFO action=fill switch=%ld fill=%ld return=%ld submenu=%u\n",
+            static_cast<long>(cmd.a),
+            static_cast<long>(cmd.b),
+            static_cast<long>(cmd.c),
+            cmd.flag ? 1u : 0u);
       }
       return true;
 

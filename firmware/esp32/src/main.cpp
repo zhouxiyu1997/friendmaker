@@ -23,7 +23,7 @@ namespace {
 
 constexpr char kHelloReply[] =
     "OK PROTO=2 MAX_BAUD=921600 WINDOW=16 QUEUE=64 "
-    "CAPS=COBS,CRC16,POLY,FAST_PALETTE,QUIET,OOB_CTRL,DIAG,HOLD_STEP,BT_PROFILE";
+    "CAPS=COBS,CRC16,POLY,FILL,FAST_PALETTE,QUIET,OOB_CTRL,DIAG,HOLD_STEP,BT_PROFILE";
 
 enum class ProtoMode : uint8_t {
   V1 = 1,
@@ -631,7 +631,7 @@ void handleV1Line(const char *line, size_t len) {
           okBuf,
           sizeof(okBuf),
           "OK %s %lu PROTO=2 MAX_BAUD=921600 WINDOW=16 QUEUE=64 "
-          "CAPS=COBS,CRC16,POLY,FAST_PALETTE,QUIET,OOB_CTRL,DIAG,HOLD_STEP,BT_PROFILE",
+          "CAPS=COBS,CRC16,POLY,FILL,FAST_PALETTE,QUIET,OOB_CTRL,DIAG,HOLD_STEP,BT_PROFILE",
           seqView.sessionHex,
           static_cast<unsigned long>(seqView.sequence));
       writeUartLine(okBuf);

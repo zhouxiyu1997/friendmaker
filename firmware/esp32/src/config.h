@@ -54,6 +54,16 @@ constexpr uint16_t HOLD_MOVE_MIN_STEPS = 10;
 constexpr uint16_t HOLD_MOVE_INITIAL_DELAY_MS = 220;
 constexpr uint16_t HOLD_MOVE_PER_STEP_MS = 17;
 
+// Atomic lag-safe Bucket Fill (`FILL`) defaults and bounds.
+constexpr uint16_t FILL_DEFAULT_SWITCH_SETTLE_MS = 650;
+constexpr uint16_t FILL_DEFAULT_ACTION_SETTLE_MS = 600;
+constexpr uint16_t FILL_DEFAULT_RETURN_SETTLE_MS = 650;
+constexpr uint16_t FILL_ACTION_PRESS_MS = 100;
+constexpr uint16_t FILL_MIN_SETTLE_MS = 100;
+constexpr uint16_t FILL_MAX_SWITCH_SETTLE_MS = 3000;
+constexpr uint16_t FILL_MAX_ACTION_SETTLE_MS = 5000;
+constexpr uint16_t FILL_MAX_RETURN_SETTLE_MS = 3000;
+
 constexpr char FIRMWARE_NAME[] = "switch-auto-draw";
 constexpr char BOARD_FAMILY[] = "esp32-classic";
 constexpr char BT_DEVICE_NAME[] = "Pro Controller";

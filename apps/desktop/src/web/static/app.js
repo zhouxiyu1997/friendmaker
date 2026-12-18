@@ -178,6 +178,8 @@ const state = {
     imageOffsetYPercent: 0,
     previewGuideMode: "none",
     recenterStrategy: "off",
+    contourFill: "background",
+    brushPickerRemembersSelection: true,
     colorMode: "mono",
     colorCount: 32,
     colorCountByMode: {
@@ -210,6 +212,8 @@ const state = {
       imageOffsetXPercent: 0,
       imageOffsetYPercent: 0,
       recenterStrategy: "off",
+      contourFill: "background",
+      brushPickerRemembersSelection: true,
     },
     execution: {
       id: null,
@@ -361,6 +365,8 @@ const els = {
   offsetXInput: document.getElementById("offset-x-input"),
   offsetYRange: document.getElementById("offset-y-range"),
   offsetYInput: document.getElementById("offset-y-input"),
+  contourFillSelect: document.getElementById("contour-fill-select"),
+  brushPickerMemoryCheckbox: document.getElementById("brush-picker-memory-checkbox"),
   recenterStrategyCheckbox: document.getElementById("recenter-strategy-checkbox"),
   studioPortSelect: document.getElementById("studio-port-select"),
   refreshPortsButton: document.getElementById("refresh-ports-button"),
@@ -628,6 +634,10 @@ function isRoundLargeBrushSelection(brushShape, brushSize) {
 
 function normalizeRecenterStrategy(value) {
   return value === "time-saving" ? "time-saving" : "off";
+}
+
+function normalizeContourFillMode(value) {
+  return value === "off" || value === "hybrid" ? value : "background";
 }
 
 function setStudioBrushSelection(brushShape, brushSize) {
@@ -1076,6 +1086,18 @@ els.offsetYRange.addEventListener("input", () => {
 
 els.recenterStrategyCheckbox.addEventListener("change", () => {
   state.studio.recenterStrategy = els.recenterStrategyCheckbox.checked ? "time-saving" : "off";
+  syncStudioUi();
+  scheduleStudioPreviewRefresh();
+});
+
+els.contourFillSelect?.addEventListener("change", () => {
+  state.studio.contourFill = normalizeContourFillMode(els.contourFillSelect.value);
+  syncStudioUi();
+  scheduleStudioPreviewRefresh();
+});
+
+els.brushPickerMemoryCheckbox?.addEventListener("change", () => {
+  state.studio.brushPickerRemembersSelection = els.brushPickerMemoryCheckbox.checked === true;
   syncStudioUi();
   scheduleStudioPreviewRefresh();
 });
@@ -1568,6 +1590,8 @@ function buildStudioGeneratePayload() {
     inputDelay: state.sharedTiming.inputDelay,
     buttonPressDuration: state.sharedTiming.buttonPressDuration,
     recenterStrategy: normalizeRecenterStrategy(state.studio.recenterStrategy),
+    contourFill: normalizeContourFillMode(state.studio.contourFill),
+    brushPickerRemembersSelection: state.studio.brushPickerRemembersSelection !== false,
     compact: true,
   };
 }
@@ -1634,6 +1658,15 @@ function applyGeneratedStudioPayload(payload) {
     imageOffsetYPercent:
       payload.profile.imageOffsetYPercent ?? state.studio.imageOffsetYPercent,
     recenterStrategy: normalizeRecenterStrategy(payload.profile.recenterStrategy),
+    contourFill: normalizeContourFillMode(
+      payload.profile.contourFill ?? payload.profile.turbo?.contourFill ?? state.studio.contourFill,
+    ),
+    brushPickerRemembersSelection:
+      typeof payload.profile.brushPickerRemembersSelection === "boolean"
+        ? payload.profile.brushPickerRemembersSelection
+        : typeof payload.profile.turbo?.brushPickerRemembersSelection === "boolean"
+          ? payload.profile.turbo.brushPickerRemembersSelection
+          : state.studio.brushPickerRemembersSelection,
   };
   state.studio.brushSize = payload.profile.brushSize ?? state.studio.brushSize;
   state.studio.brushShape = normalizeBrushShapeValue(payload.profile.brushShape);
@@ -1676,9 +1709,21 @@ function applyGeneratedStudioPayload(payload) {
     recenterStrategy === "time-saving" && payload.stats.pathStats
       ? ` · ${formatRecenterStats(payload.stats.pathStats)}`
       : "";
+  const fillCount = Number(payload.stats?.fillCount ?? payload.stats?.plannerStats?.fillCount ?? 0);
+  const backgroundPreFilled = Boolean(
+    payload.stats?.backgroundPreFilled ?? payload.stats?.plannerStats?.backgroundPreFilled,
+  );
+  const fillStatsLabel =
+    fillCount > 0
+      ? backgroundPreFilled
+        ? ` · 油漆桶 ${fillCount} 次（含背景预填充）`
+        : ` · 油漆桶 ${fillCount} 次`
+      : backgroundPreFilled
+        ? " · 已启用背景预填充"
+        : "";
   els.statCommands.textContent = payload.stats.pathStats
-    ? `${payload.stats.commandCount} · L ${payload.stats.pathStats.lineRunCount}${recenterStatsLabel}`
-    : String(payload.stats.commandCount);
+    ? `${payload.stats.commandCount} · L ${payload.stats.pathStats.lineRunCount}${fillStatsLabel}${recenterStatsLabel}`
+    : `${payload.stats.commandCount}${fillStatsLabel}`;
   els.statRuntime.textContent = payload.stats.estimatedRuntimeLabel;
   void updatePreviewBounds(payload);
   renderOfficialPalettePreview();
@@ -2826,6 +2871,12 @@ function setStudioBusy(isBusy) {
   els.offsetXRange.disabled = isBusy;
   els.offsetYRange.disabled = isBusy;
   els.recenterStrategyCheckbox.disabled = isBusy;
+  if (els.contourFillSelect) {
+    els.contourFillSelect.disabled = isBusy;
+  }
+  if (els.brushPickerMemoryCheckbox) {
+    els.brushPickerMemoryCheckbox.disabled = isBusy;
+  }
   els.sizeSelect.disabled = isBusy;
   els.brushSizeSelect.disabled = isBusy;
   els.copyButton.disabled = isBusy || state.commands.length === 0;
@@ -3963,6 +4014,12 @@ function syncStudioUi() {
   els.offsetYInput.value = String(state.studio.imageOffsetYPercent);
   els.recenterStrategyCheckbox.checked =
     normalizeRecenterStrategy(state.studio.recenterStrategy) === "time-saving";
+  if (els.contourFillSelect) {
+    els.contourFillSelect.value = normalizeContourFillMode(state.studio.contourFill);
+  }
+  if (els.brushPickerMemoryCheckbox) {
+    els.brushPickerMemoryCheckbox.checked = state.studio.brushPickerRemembersSelection !== false;
+  }
   els.previewGuideSelect.value = state.studio.previewGuideMode;
   els.previewCanvas.dataset.guide = state.studio.previewGuideMode;
   els.colorModeSelect.value = state.studio.colorMode;
@@ -4021,6 +4078,12 @@ function syncStudioUi() {
   els.offsetYInput.disabled = state.studio.busy || executionActive;
   els.colorModeSelect.disabled = state.studio.busy || executionActive;
   els.recenterStrategyCheckbox.disabled = state.studio.busy || executionActive;
+  if (els.contourFillSelect) {
+    els.contourFillSelect.disabled = state.studio.busy || executionActive;
+  }
+  if (els.brushPickerMemoryCheckbox) {
+    els.brushPickerMemoryCheckbox.disabled = state.studio.busy || executionActive;
+  }
   els.autoRemoveBackgroundCheckbox.disabled = state.studio.busy || executionActive;
   els.previewGuideSelect.disabled = false;
   els.colorCountSelect.disabled =

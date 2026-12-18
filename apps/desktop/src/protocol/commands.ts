@@ -50,6 +50,14 @@ export interface DrawPointCommand {
   button: ControllerButton;
 }
 
+export interface FillCommand {
+  type: "fill";
+  switchSettleMs?: number;
+  fillSettleMs?: number;
+  returnSettleMs?: number;
+  useSubmenu?: boolean;
+}
+
 export interface PressCommand {
   type: "press";
   button: ControllerButton;
@@ -103,6 +111,7 @@ export type DrawCommand =
   | LineCommand
   | PolyCommand
   | DrawPointCommand
+  | FillCommand
   | PressCommand
   | ColorCommand
   | BasicPaletteResetCommand
@@ -158,6 +167,21 @@ export function polyCommand(segments: PolySegment[]): PolyCommand {
 
 export function drawCommand(button: ControllerButton): DrawPointCommand {
   return { type: "draw", button };
+}
+
+export function fillCommand(options?: {
+  switchSettleMs?: number;
+  fillSettleMs?: number;
+  returnSettleMs?: number;
+  useSubmenu?: boolean;
+}): FillCommand {
+  return {
+    type: "fill",
+    ...(options?.switchSettleMs !== undefined ? { switchSettleMs: options.switchSettleMs } : {}),
+    ...(options?.fillSettleMs !== undefined ? { fillSettleMs: options.fillSettleMs } : {}),
+    ...(options?.returnSettleMs !== undefined ? { returnSettleMs: options.returnSettleMs } : {}),
+    ...(options?.useSubmenu !== undefined ? { useSubmenu: options.useSubmenu } : {}),
+  };
 }
 
 export function pressButtonCommand(button: ControllerButton): PressCommand {

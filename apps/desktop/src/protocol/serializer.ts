@@ -1,4 +1,5 @@
 import type { DrawCommand } from "./commands.js";
+import { DEFAULT_FILL_TIMING } from "./timing.js";
 
 export function serializeCommand(command: DrawCommand): string {
   switch (command.type) {
@@ -29,6 +30,21 @@ export function serializeCommand(command: DrawCommand): string {
       return `POLY ${command.segments.map((segment) => `${segment.dir}${segment.steps}`).join(" ")}`;
     case "draw":
       return "P";
+    case "fill": {
+      const switchSettleMs = command.switchSettleMs ?? DEFAULT_FILL_TIMING.switchSettleMs;
+      const fillSettleMs = command.fillSettleMs ?? DEFAULT_FILL_TIMING.fillSettleMs;
+      const returnSettleMs = command.returnSettleMs ?? DEFAULT_FILL_TIMING.returnSettleMs;
+      const useSubmenu = command.useSubmenu ?? DEFAULT_FILL_TIMING.useSubmenu;
+      if (
+        switchSettleMs === DEFAULT_FILL_TIMING.switchSettleMs &&
+        fillSettleMs === DEFAULT_FILL_TIMING.fillSettleMs &&
+        returnSettleMs === DEFAULT_FILL_TIMING.returnSettleMs &&
+        useSubmenu === DEFAULT_FILL_TIMING.useSubmenu
+      ) {
+        return "FILL";
+      }
+      return `FILL ${switchSettleMs} ${fillSettleMs} ${returnSettleMs} ${useSubmenu ? 1 : 0}`;
+    }
     case "press":
       return `BTN ${command.button}`;
     case "color":

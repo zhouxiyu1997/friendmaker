@@ -585,6 +585,13 @@ const TRANSLATIONS_EN = {
   "如果已经很稳但觉得太慢，可以每次只减 1 到 2ms，然后重新复测。": "If it is stable but too slow, reduce only 1 to 2 ms at a time and retest.",
   "如果 A 偶尔没画出来、少点或漏步，先加 1 到 3ms 再测。": "If A sometimes misses, dots are missing, or steps are skipped, add 1 to 3 ms and test again.",
   "如果已经不漏点，只是想更快，可以慢慢往下减，避免一下子减太多。": "If dots are no longer missed and you only want more speed, reduce slowly and avoid dropping too much at once.",
+  "油漆桶填充模式": "Bucket Fill Mode",
+  "关闭（纯笔刷）": "Off (brush only)",
+  "背景预填充（推荐）": "Background Pre-Fill (Recommended)",
+  "混合轮廓填充（极速）": "Hybrid Contour + Fill (Turbo)",
+  "笔刷菜单记住上次选中的大小": "Brush Picker Remembers Last Size",
+  "适配实机 Switch 笔刷页记忆行为，多笔刷切换时按上次位置相对移动。": "Matches real Switch brush-picker memory by navigating relative to the previously selected brush.",
+  "已启用背景预填充": "background pre-fill enabled",
 };
 
 const DYNAMIC_PATTERNS = [
@@ -615,6 +622,8 @@ const DYNAMIC_PATTERNS = [
   [/^回中优化：(.+)$/u, (_, detail) => `Recenter optimization: ${translateText(detail)}`],
   [/^回中 0 次$/u, "recenter 0 times"],
   [/^回中 0 次 · 阈值 (\d+) 格$/u, "recenter 0 times · threshold $1 steps"],
+  [/^油漆桶 (\d+) 次（含背景预填充）$/u, "bucket fill $1× (incl. bg pre-fill)"],
+  [/^油漆桶 (\d+) 次$/u, "bucket fill $1×"],
   [/^回中 (\d+) 次 · 省 (.+) · 阈值 (\d+) 格$/u, (_, count, duration, threshold) => `recenter ${count} times · saved ${translateText(duration)} · threshold ${threshold} steps`],
   [/^执行失败：(.+)$/u, (_, detail) => `Execution failed: ${translateText(detail)}`],
   [/^恢复脚本已保存：(.+)$/u, "Resume script saved: $1"],

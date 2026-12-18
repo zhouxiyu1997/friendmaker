@@ -31,6 +31,7 @@ enum class CommandKind : uint8_t {
   Stick,
   DrawLine,
   DrawPoly,
+  Fill,
   HoldButton,
   TapButton,
   PaletteConfig,

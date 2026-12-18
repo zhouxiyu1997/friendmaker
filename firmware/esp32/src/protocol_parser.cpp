@@ -605,6 +605,46 @@ bool parseCanonicalCommand(
     return true;
   }
 
+  if (tok[0].equals("FILL")) {
+    if (n == 1) {
+      cmdOut.kind = CommandKind::Fill;
+      cmdOut.a = 650;
+      cmdOut.b = 600;
+      cmdOut.c = 650;
+      cmdOut.flag = false;
+      return true;
+    }
+    if (n != 4 && n != 5) {
+      errorOut = "invalid fill";
+      return false;
+    }
+    int32_t switchSettleMs = 0;
+    int32_t fillSettleMs = 0;
+    int32_t returnSettleMs = 0;
+    uint32_t useSubmenu = 0;
+    if (!parseStrictInt32(tok[1].ptr, tok[1].len, switchSettleMs) ||
+        !parseStrictInt32(tok[2].ptr, tok[2].len, fillSettleMs) ||
+        !parseStrictInt32(tok[3].ptr, tok[3].len, returnSettleMs) ||
+        switchSettleMs < 100 || switchSettleMs > 3000 ||
+        fillSettleMs < 100 || fillSettleMs > 5000 ||
+        returnSettleMs < 100 || returnSettleMs > 3000) {
+      errorOut = "invalid fill";
+      return false;
+    }
+    if (n == 5) {
+      if (!parseStrictUint32(tok[4].ptr, tok[4].len, useSubmenu) || useSubmenu > 1) {
+        errorOut = "invalid fill";
+        return false;
+      }
+    }
+    cmdOut.kind = CommandKind::Fill;
+    cmdOut.a = switchSettleMs;
+    cmdOut.b = fillSettleMs;
+    cmdOut.c = returnSettleMs;
+    cmdOut.flag = (useSubmenu == 1);
+    return true;
+  }
+
   if (tok[0].equals("HOLD")) {
     if (n != 3) {
       errorOut = "invalid hold";

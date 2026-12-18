@@ -24,6 +24,11 @@ class SwitchController {
   bool drawStroke();
   bool drawLine(int dx, int dy, uint8_t stride = 1);
   bool drawPolyline(const PolySegment *segments, uint8_t count);
+  bool executeBucketFill(
+      uint16_t switchSettleMs = FILL_DEFAULT_SWITCH_SETTLE_MS,
+      uint16_t fillSettleMs = FILL_DEFAULT_ACTION_SETTLE_MS,
+      uint16_t returnSettleMs = FILL_DEFAULT_RETURN_SETTLE_MS,
+      bool useSubmenu = false);
   bool pressButton(ControllerButton button);
   bool holdButton(ControllerButton button, uint16_t holdMs);
   bool tapButton(ControllerButton button, uint16_t count);

@@ -805,42 +805,153 @@ test("ManagedSerialSessionSender wires TransportSupervisor for session reuse, CO
   assert.ok(recovered.prefixCommands.includes("M 1 0"));
 });
 
-test("SimulatedDevice resets brush picker focus on X->X, tracks official slotColors on BC, and applies fastPalette timing", () => {
-  const device = new SimulatedDevice({ canvasWidth: 64, canvasHeight: 64 });
+test("SimulatedDevice honors brushPickerRemembersSelection (true & false), handles UP/DOWN/LEFT/RIGHT in any order, tracks official slotColors on BC, and applies fastPalette timing", () => {
+  // 1. Default real-Switch mode (brushPickerRemembersSelection: true)
+  const memoryDevice = new SimulatedDevice({ canvasWidth: 64, canvasHeight: 64 });
   assert.deepEqual(
-    device.getSnapshot().slotColors,
+    memoryDevice.getSnapshot().slotColors,
     DEFAULT_PALETTE_SLOT_CELLS.map((cell) => cell.colorHex),
   );
 
-  // Switch sequentially across multiple brushes (27s -> 13s -> 3s -> 1s) using standard picker-reset commands
   const targetSizes = [27, 13, 3, 1] as const;
+  let prevBrush: { brushSize: 1 | 3 | 7 | 13 | 19 | 27; brushShape: "square" | "round" } | null =
+    null;
   for (const size of targetSizes) {
     const switchCmds = serializeCommands(
-      buildBrushSwitchCommands({ brushSize: size, brushShape: "square" }, { exitSettleMs: 100 }),
+      buildBrushSwitchCommands(
+        { brushSize: size, brushShape: "square" },
+        {
+          from: prevBrush,
+          exitSettleMs: 100,
+          assumePickerResetsToDefault: false,
+        },
+      ),
     );
     for (const cmd of switchCmds) {
-      const res = device.executeRawCommand(cmd);
+      const res = memoryDevice.executeRawCommand(cmd);
       assert.equal(res.ok, true, `Failed command: ${cmd}`);
     }
-    const snap = device.getSnapshot();
+    const snap = memoryDevice.getSnapshot();
     assert.equal(snap.brushSize, size);
     assert.equal(snap.brushShape, "square");
+    prevBrush = { brushSize: size, brushShape: "square" };
   }
 
-  // BC updates slotColors from OFFICIAL_COLOR_GRID and matches fastPalette: true duration exactly
+  // Discrete UP/DOWN/LEFT/RIGHT button taps inside brush picker work cleanly in any order
+  for (const cmd of ["BTN X", "BTN X", "BTN RIGHT", "BTN RIGHT", "BTN UP", "BTN A", "BTN A", "BTN A"]) {
+    assert.equal(memoryDevice.executeRawCommand(cmd).ok, true);
+  }
+  assert.equal(memoryDevice.getSnapshot().brushSize, 7);
+  assert.equal(memoryDevice.getSnapshot().brushShape, "round");
+
+  // 2. Legacy reset-to-(0,2) mode (brushPickerRemembersSelection: false)
+  const resetDevice = new SimulatedDevice({
+    canvasWidth: 64,
+    canvasHeight: 64,
+    brushPickerRemembersSelection: false,
+  });
+  for (const size of targetSizes) {
+    const switchCmds = serializeCommands(
+      buildBrushSwitchCommands(
+        { brushSize: size, brushShape: "square" },
+        { exitSettleMs: 100, assumePickerResetsToDefault: true },
+      ),
+    );
+    for (const cmd of switchCmds) {
+      assert.equal(resetDevice.executeRawCommand(cmd).ok, true);
+    }
+    assert.equal(resetDevice.getSnapshot().brushSize, size);
+    assert.equal(resetDevice.getSnapshot().brushShape, "square");
+  }
+
+  // 3. BC updates slotColors from OFFICIAL_COLOR_GRID and matches fastPalette: true duration exactly
   const expectedFastMs = estimateBasicPaletteConfigDurationMs(2, 0, 11, DEFAULT_SAFE_INPUT_TIMING, {
     fastPalette: true,
   });
   const slowMs = estimateBasicPaletteConfigDurationMs(2, 0, 11, DEFAULT_SAFE_INPUT_TIMING, {
     fastPalette: false,
   });
-  const bcRes = device.executeRawCommand("BC 2 0 11");
+  const bcRes = memoryDevice.executeRawCommand("BC 2 0 11");
   assert.equal(bcRes.ok, true);
-  assert.equal(device.getSnapshot().slotColors[2], OFFICIAL_COLOR_GRID[0]?.[11]);
+  assert.equal(memoryDevice.getSnapshot().slotColors[2], OFFICIAL_COLOR_GRID[0]?.[11]);
   assert.equal(bcRes.simulatedDurationMs, expectedFastMs);
   assert.ok(bcRes.simulatedDurationMs < slowMs);
 
   // BC RESET restores initial slot colors
-  assert.equal(device.executeRawCommand("BC RESET").ok, true);
-  assert.equal(device.getSnapshot().slotColors[2], DEFAULT_PALETTE_SLOT_CELLS[2]?.colorHex);
+  assert.equal(memoryDevice.executeRawCommand("BC RESET").ok, true);
+  assert.equal(memoryDevice.getSnapshot().slotColors[2], DEFAULT_PALETTE_SLOT_CELLS[2]?.colorHex);
+});
+
+test("FILL ACK timeout, HELLO FILL capability negotiation, and /api/generate contourFill passthrough", async (t) => {
+  // 1. FILL ACK timeout calculation covers default & custom settle parameters + margin
+  const defaultFillTimeout = getAckTimeoutForCommand("FILL", 2_000, DEFAULT_SAFE_INPUT_TIMING);
+  const customFillTimeout = getAckTimeoutForCommand(
+    "FILL 2000 3500 2000 1",
+    2_000,
+    DEFAULT_SAFE_INPUT_TIMING,
+  );
+  assert.ok(defaultFillTimeout >= 6_000, `Expected default FILL timeout >= 6000ms, got ${defaultFillTimeout}`);
+  assert.ok(customFillTimeout > defaultFillTimeout + 5_000);
+  assert.equal(getAckTimeoutForCommand("FILL bad args", 2_000, DEFAULT_SAFE_INPUT_TIMING), 10_000);
+
+  // 2. VirtualEsp32Firmware advertises FILL in HELLO CAPS and SerialCommandSession parses it
+  const fw = new VirtualEsp32Firmware({ canvasWidth: 32, canvasHeight: 32 }, { commandExecDelayMs: 0 });
+  const hub = new VirtualUsbHub(fw, "COM12");
+  const session = new SerialCommandSession("COM12", 115200, {
+    portFactory: hub.createPortFactory(),
+    controlLineSettleMs: 1,
+    resetDetectWindowMs: 5,
+    postBootSettleMs: 1,
+    baudSwitchSettleMs: 5,
+  });
+  await session.open();
+  assert.equal(session.hasCapability("FILL"), true);
+  assert.equal(session.hasCapability("POLY"), true);
+  await session.close();
+
+  // 3. Web server /api/generate merges contourFill & brushPickerRemembersSelection into profile.turbo and returns fill stats
+  const server = await startWebServer({ host: "127.0.0.1", port: 0 });
+  t.after(async () => {
+    await server.close();
+  });
+
+  // Solid red 256x256 opaque image in official mode triggers Tier 1 global background pre-fill
+  const redPng = await sharp({
+    create: { width: 64, height: 64, channels: 4, background: { r: 212, g: 39, b: 0, alpha: 255 } },
+  })
+    .png()
+    .toBuffer();
+  const resp = await fetch(`${server.url}/api/generate`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      imageDataUrl: `data:image/png;base64,${redPng.toString("base64")}`,
+      size: 256,
+      brushSize: 1,
+      mode: "official",
+      contourFill: "hybrid",
+      brushPickerRemembersSelection: false,
+      compact: true,
+    }),
+  });
+  assert.equal(resp.status, 200);
+  const payload = (await resp.json()) as {
+    profile: {
+      contourFill?: string;
+      brushPickerRemembersSelection?: boolean;
+      turbo?: { contourFill?: string; brushPickerRemembersSelection?: boolean };
+    };
+    stats: {
+      fillCount?: number;
+      backgroundPreFilled?: boolean;
+      contourFillLayers?: number;
+    };
+  };
+  assert.equal(payload.profile.contourFill, "hybrid");
+  assert.equal(payload.profile.turbo?.contourFill, "hybrid");
+  assert.equal(payload.profile.brushPickerRemembersSelection, false);
+  assert.equal(payload.profile.turbo?.brushPickerRemembersSelection, false);
+  assert.equal(typeof payload.stats.fillCount, "number");
+  assert.equal(typeof payload.stats.backgroundPreFilled, "boolean");
+  assert.equal(typeof payload.stats.contourFillLayers, "number");
 });

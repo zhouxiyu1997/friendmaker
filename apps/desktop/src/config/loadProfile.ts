@@ -53,6 +53,16 @@ function toOptionalBoolean(value: unknown, fallback: boolean): boolean {
   return typeof value === "boolean" ? value : fallback;
 }
 
+function toContourFillMode(
+  value: unknown,
+  fallback: NonNullable<TurboOptions["contourFill"]>,
+): NonNullable<TurboOptions["contourFill"]> {
+  if (value === "off" || value === "background" || value === "hybrid") {
+    return value;
+  }
+  return fallback;
+}
+
 function parseTurboOptions(raw: unknown): TurboOptions {
   if (raw === undefined || raw === null || typeof raw !== "object") {
     return { ...DEFAULT_TURBO_OPTIONS };
@@ -74,6 +84,35 @@ function parseTurboOptions(raw: unknown): TurboOptions {
     brushExitSettleMs: toNonNegativeNumber(
       candidate.brushExitSettleMs,
       DEFAULT_TURBO_OPTIONS.brushExitSettleMs,
+    ),
+    contourFill: toContourFillMode(candidate.contourFill, DEFAULT_TURBO_OPTIONS.contourFill),
+    brushPickerRemembersSelection: toOptionalBoolean(
+      candidate.brushPickerRemembersSelection,
+      DEFAULT_TURBO_OPTIONS.brushPickerRemembersSelection,
+    ),
+    fillSwitchSettleMs: toNonNegativeNumber(
+      candidate.fillSwitchSettleMs,
+      DEFAULT_TURBO_OPTIONS.fillSwitchSettleMs,
+    ),
+    fillActionSettleMs: toNonNegativeNumber(
+      candidate.fillActionSettleMs,
+      DEFAULT_TURBO_OPTIONS.fillActionSettleMs,
+    ),
+    fillReturnSettleMs: toNonNegativeNumber(
+      candidate.fillReturnSettleMs,
+      DEFAULT_TURBO_OPTIONS.fillReturnSettleMs,
+    ),
+    fillUseSubmenu: toOptionalBoolean(
+      candidate.fillUseSubmenu,
+      DEFAULT_TURBO_OPTIONS.fillUseSubmenu,
+    ),
+    fillMinZonePixels: toNonNegativeNumber(
+      candidate.fillMinZonePixels,
+      DEFAULT_TURBO_OPTIONS.fillMinZonePixels,
+    ),
+    fillMinSeedClearance: toNonNegativeNumber(
+      candidate.fillMinSeedClearance,
+      DEFAULT_TURBO_OPTIONS.fillMinSeedClearance,
     ),
   };
 }

@@ -28,6 +28,14 @@
     "skipWhiteBackground": true,
     "diagonalMove": false,
     "continuousHoldMove": false,
-    "brushExitSettleMs": 3000
+    "brushExitSettleMs": 3000,
+    "contourFill": "hybrid",
+    "brushPickerRemembersSelection": true,
+    "fillSwitchSettleMs": 650,
+    "fillActionSettleMs": 600,
+    "fillReturnSettleMs": 650,
+    "fillUseSubmenu": false,
+    "fillMinZonePixels": 350,
+    "fillMinSeedClearance": 3
   }
 }

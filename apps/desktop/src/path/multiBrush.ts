@@ -1194,7 +1194,9 @@ export interface RasterizedCanvasResult {
   activeSlot: number;
   moveSteps: number;
   paintSteps: number;
+  fillCount: number;
   outOfBoundsStamps: number;
+  hoveredLaggy27Round: boolean;
 }
 
 const BRUSH_SIZE_BY_COLUMN: readonly BrushSize[] = [1, 3, 7, 13, 19, 27];
@@ -1220,12 +1222,18 @@ export function rasterizeCommandsToCanvas(
   let brushShape: BrushShape = "round";
 
   // Track X -> X -> [M dx dy] -> A -> A -> A brush picker state machine!
+  // Real Switch hardware remembers the previously selected brush across picker openings
+  // after the initial (row=0, col=2) 7px round default.
+  const pickerRemembersSelection = profile.turbo?.brushPickerRemembersSelection ?? false;
+  let pickerOpenedOnce = false;
   let pickerState: "canvas" | "x1" | "picker" | "a1" | "a2" = "canvas";
   let pickerCol = BRUSH_SELECTOR_COLUMN_BY_SIZE[7];
   let pickerRow = BRUSH_SELECTOR_ROW_BY_SHAPE.round;
+  let hoveredLaggy27Round = false;
 
   let moveSteps = 0;
   let paintSteps = 0;
+  let fillCount = 0;
   let outOfBoundsStamps = 0;
 
   const stampAt = (cx: number, cy: number) => {
@@ -1244,6 +1252,48 @@ export function rasterizeCommandsToCanvas(
     }
   };
 
+  const floodFill4At = (sx: number, sy: number) => {
+    if (sx < 0 || sy < 0 || sx >= width || sy >= height) {
+      outOfBoundsStamps += 1;
+      return;
+    }
+    const fillHex = slotHexes[activeSlot] ?? "#000000";
+    const startIdx = sy * width + sx;
+    // Physical Switch blank canvas is white (#ffffff).
+    const startVisual = pixels[startIdx] ?? "#ffffff";
+    if (startVisual === fillHex) {
+      return;
+    }
+
+    const queue = new Int32Array(width * height);
+    let head = 0;
+    let tail = 0;
+    pixels[startIdx] = fillHex;
+    queue[tail++] = startIdx;
+
+    while (head < tail) {
+      const idx = queue[head++]!;
+      const x = idx % width;
+      const y = (idx / width) | 0;
+      if (x + 1 < width && (pixels[idx + 1] ?? "#ffffff") === startVisual) {
+        pixels[idx + 1] = fillHex;
+        queue[tail++] = idx + 1;
+      }
+      if (x - 1 >= 0 && (pixels[idx - 1] ?? "#ffffff") === startVisual) {
+        pixels[idx - 1] = fillHex;
+        queue[tail++] = idx - 1;
+      }
+      if (y + 1 < height && (pixels[idx + width] ?? "#ffffff") === startVisual) {
+        pixels[idx + width] = fillHex;
+        queue[tail++] = idx + width;
+      }
+      if (y - 1 >= 0 && (pixels[idx - width] ?? "#ffffff") === startVisual) {
+        pixels[idx - width] = fillHex;
+        queue[tail++] = idx - width;
+      }
+    }
+  };
+
   for (const command of commands) {
     switch (command.type) {
       case "press":
@@ -1252,8 +1302,11 @@ export function rasterizeCommandsToCanvas(
             pickerState = "x1";
           } else if (pickerState === "x1") {
             pickerState = "picker";
-            pickerCol = 2;
-            pickerRow = 0;
+            if (!pickerRemembersSelection || !pickerOpenedOnce) {
+              pickerCol = BRUSH_SELECTOR_COLUMN_BY_SIZE[7];
+              pickerRow = BRUSH_SELECTOR_ROW_BY_SHAPE.round;
+            }
+            pickerOpenedOnce = true;
           }
         } else if (command.button === "A") {
           if (pickerState === "picker") {
@@ -1269,8 +1322,21 @@ export function rasterizeCommandsToCanvas(
         break;
       case "move":
         if (pickerState === "picker") {
-          pickerCol += command.dx;
-          pickerRow += command.dy;
+          // Firmware executes horizontal steps before vertical steps inside `M dx dy`.
+          const stepX = command.dx === 0 ? 0 : command.dx > 0 ? 1 : -1;
+          for (let i = 0; i < Math.abs(command.dx); i += 1) {
+            pickerCol += stepX;
+            if (pickerRow === 0 && pickerCol === 5) {
+              hoveredLaggy27Round = true;
+            }
+          }
+          const stepY = command.dy === 0 ? 0 : command.dy > 0 ? 1 : -1;
+          for (let i = 0; i < Math.abs(command.dy); i += 1) {
+            pickerRow += stepY;
+            if (pickerRow === 0 && pickerCol === 5) {
+              hoveredLaggy27Round = true;
+            }
+          }
         } else {
           const steps =
             command.mode === "diagonal"
@@ -1288,6 +1354,10 @@ export function rasterizeCommandsToCanvas(
       case "draw":
         stampAt(cursorX, cursorY);
         paintSteps += 1;
+        break;
+      case "fill":
+        floodFill4At(cursorX, cursorY);
+        fillCount += 1;
         break;
       case "line": {
         const steps = Math.abs(command.dx) + Math.abs(command.dy);
@@ -1360,7 +1430,9 @@ export function rasterizeCommandsToCanvas(
     activeSlot,
     moveSteps,
     paintSteps,
+    fillCount,
     outOfBoundsStamps,
+    hoveredLaggy27Round,
   };
 }
 
