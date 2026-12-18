@@ -1872,21 +1872,24 @@ export class SerialCommandSession {
   }
 
   sendControlOp(op: V2CtrlOpValue, timeoutMs = 600): Promise<V2AckPayload | null> {
-    if (op !== V2CtrlOp.ABORT) return this.writeControlOp(op, timeoutMs);
+    if (op !== V2CtrlOp.ABORT) return this.requestControl(op, timeoutMs);
     // Stop, reset and an in-flight failure may all request the same queue flush.
     this.v2Aborted = true;
-    this.abortPending ??= this.writeControlOp(op, timeoutMs);
+    this.abortPending ??= this.requestControl(op, timeoutMs);
     return this.abortPending;
   }
 
+  private isStopped(ack: V2AckPayload | null): boolean {
+    return ack?.status === V2AckStatus.OK && !(ack.execFlags & V2ExecFlag.BUSY) && ack.ackedSeq === ack.execSeq;
+  }
+
   async abortAndConfirm(): Promise<void> {
-    const ack = await this.sendControlOp(V2CtrlOp.ABORT);
-    if (ack?.status !== V2AckStatus.OK || (ack.execFlags & V2ExecFlag.BUSY) || ack.ackedSeq !== ack.execSeq) {
+    if (!this.isStopped(await this.sendControlOp(V2CtrlOp.ABORT))) {
       throw new Error("无法确认设备已经停笔，请检查设备和画布后再继续。");
     }
   }
 
-  private async writeControlOp(op: V2CtrlOpValue, timeoutMs: number): Promise<V2AckPayload | null> {
+  private async requestControl(op: V2CtrlOpValue, timeoutMs: number): Promise<V2AckPayload | null> {
     if (op === V2CtrlOp.PAUSE) {
       this.pausedAt ??= Date.now();
     } else if (op === V2CtrlOp.RESUME && this.pausedAt !== null) {
@@ -1899,13 +1902,30 @@ export class SerialCommandSession {
       this.pausedAt = null;
     }
 
-    if (!this.port?.isOpen || this.protocolVersionValue !== 2) {
-      if (op === V2CtrlOp.ABORT) {
-        this.interruptAckWait?.();
-      }
-      return null;
+    // A lost control frame leaves the accepted window running. Retry idempotent controls once
+    // within the original budget, unless a later pause/resume/stop has superseded this request.
+    const abort = op === V2CtrlOp.ABORT;
+    const pauseOrResume = op === V2CtrlOp.PAUSE || op === V2CtrlOp.RESUME;
+    const firstWait = abort || pauseOrResume ? Math.min(50, timeoutMs) : timeoutMs;
+    const batch = this.activeV2FrameListener;
+    let ack = await this.writeControlOp(op, firstWait);
+    const stillCurrent = () => abort || (
+      batch === this.activeV2FrameListener &&
+      !this.v2Aborted &&
+      (op === V2CtrlOp.PAUSE) === (this.pausedAt !== null)
+    );
+    if (!ack && this.isConnected && firstWait < timeoutMs && stillCurrent()) {
+      this.retriesTotal++;
+      ack = await this.writeControlOp(op, timeoutMs - firstWait);
     }
+    if (abort || (pauseOrResume && ack?.status !== V2AckStatus.OK && stillCurrent())) {
+      this.interruptAckWait?.();
+    }
+    return ack;
+  }
 
+  private async writeControlOp(op: V2CtrlOpValue, timeoutMs: number): Promise<V2AckPayload | null> {
+    if (!this.port?.isOpen || this.protocolVersionValue !== 2) return null;
     const seq = this.nextCtrlSeq();
     const sentAt = Date.now();
     const waitPromise = new Promise<V2AckPayload | null>((resolve) => {
@@ -1947,9 +1967,6 @@ export class SerialCommandSession {
       }
       this.emitMetrics();
     }
-    if (op === V2CtrlOp.ABORT) {
-      this.interruptAckWait?.();
-    }
     return ack;
   }
 
@@ -1974,7 +1991,10 @@ export class SerialCommandSession {
       try {
         if (port.isOpen && !openingPromise && !options.preserveDeviceSession && this.protocolVersionValue === 2) {
           if (this.isSending) await this.sendControlOp(V2CtrlOp.ABORT);
-          await this.sendControlOp(V2CtrlOp.EXIT_V2);
+          // Keep a possibly running queue in v2 so a later connection can detect it.
+          if (!this.abortPending || this.isStopped(await this.abortPending)) {
+            await this.sendControlOp(V2CtrlOp.EXIT_V2);
+          }
         }
         this.interruptAckWait?.();
         this.interruptAckWait = null;
@@ -2044,8 +2064,10 @@ export class SerialCommandSession {
   private applyPongTelemetry(frame: V2Frame, pong: V2PongPayload): void {
     this.lastDeviceSessionId = frame.sessionId;
     this.rxCredits = pong.rxCredits;
-    this.ackedSeq = pong.ackedSeq;
-    this.execSeq = pong.execSeq;
+    // An idle board can still advertise the previous process's sequence numbers.
+    const sameSession = frame.sessionId === this.sessionIdNum;
+    this.ackedSeq = sameSession ? pong.ackedSeq : 0;
+    this.execSeq = sameSession ? pong.execSeq : 0;
     this.btStateCode = pong.btState;
     this.execFlags = pong.execFlags;
     this.uptimeMs = pong.uptimeMs;

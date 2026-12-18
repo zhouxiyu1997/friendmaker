@@ -169,6 +169,7 @@ export class TransportSupervisor implements SenderControls {
   }
 
   stop(): void {
+    this.paused = false;
     this.stopped = true;
     const active = this.session;
     if (active?.protocolVersion === 2 && active.isConnected) {
@@ -209,28 +210,25 @@ export class TransportSupervisor implements SenderControls {
   private async captureHardwareIdentity(
     requestedPath: string,
     explicit?: SerialPortHardwareIdentity,
-  ): Promise<SerialPortHardwareIdentity> {
-    if (explicit) {
-      return explicit;
-    }
-
-    const preferredPath = preferSerialPath(requestedPath);
-    try {
-      const ports = await this.listPortsFn();
-      const matched = ports.find((port) => preferSerialPath(port.path) === preferredPath);
-      if (matched) {
-        return matched;
+  ): Promise<SerialPortHardwareIdentity | null> {
+    let identity = explicit;
+    if (!identity) {
+      try {
+        const ports = await this.listPortsFn();
+        identity = ports.find((port) => preferSerialPath(port.path) === requestedPath);
+      } catch {
+        // The selected path is usable for the initial connection only.
+        return null;
       }
-    } catch {
-      // Fall back to path-only identity if listing fails.
     }
-
-    return { path: preferredPath };
+    return identity?.serialNumber?.trim() || identity?.pnpId?.trim() || identity?.locationId?.trim()
+      ? identity
+      : null;
   }
 
   private async resolvePortPathForReconnect(): Promise<string | null> {
     if (!this.hardwareIdentity) {
-      return this.currentPortPath;
+      return null;
     }
 
     try {
@@ -248,7 +246,6 @@ export class TransportSupervisor implements SenderControls {
   }
 
   async send(commands: string[], sendOptions: SupervisedSendOptions): Promise<void> {
-    this.paused = false;
     this.stopped = false;
     this.reconnectAttempts = 0;
     this.lastError = null;
@@ -385,6 +382,13 @@ export class TransportSupervisor implements SenderControls {
           throw error;
         }
 
+        if (!this.hardwareIdentity) {
+          if (session.isConnected) await session.sendControlOp(V2CtrlOp.ABORT);
+          this.lastError = "无法确认原设备身份，请检查设备已停笔，重新选择串口后再继续。";
+          this.setState("FAILED", sendOptions);
+          throw new Error(this.lastError, { cause: error });
+        }
+
         // Enter RECONNECTING state and attempt transparent recovery within grace window.
         this.lastError = reason;
         this.setState("RECONNECTING", sendOptions);
@@ -394,6 +398,7 @@ export class TransportSupervisor implements SenderControls {
 
         const caps = session.currentCapabilities;
         const timeouts = session.pendingTimeouts();
+        const priorAccepted = session.lastAckedSeq;
         await session.close({ preserveDeviceSession: true });
         this.session = null;
 
@@ -475,7 +480,12 @@ export class TransportSupervisor implements SenderControls {
         // Drain the accepted prefix. Never give a new sequence to an accepted command.
         const accepted = current.lastAckedSeq;
         const confirmed = seqOffsetForMainBatch + completedCount - batchStartIndex;
-        if (current.lastExecutedSeq < confirmed || accepted > seqOffsetForMainBatch + remaining.length) {
+        // A previous ACK rolling back means the board flushed commands while USB was down.
+        if (
+          current.lastExecutedSeq < confirmed ||
+          accepted < priorAccepted ||
+          accepted >= session.currentSequence
+        ) {
           return requireManualResume();
         }
         // A long POLY or palette edit can exceed the default drain timeout on its own.

@@ -246,6 +246,10 @@ test("port hardware identity matching rebinds across OS path re-enumeration", ()
   assert.equal(findMatchingPort([replacement], original), null);
   assert.equal(findMatchingPort([original, ...reenumeratedPorts], original), null);
   assert.equal(findMatchingPort([{ path: "COM4", label: "unknown" }], original), null);
+  const modelOnly = { path: "COM4", vendorId: "10c4", productId: "ea60" };
+  assert.equal(findMatchingPort([original], modelOnly), null);
+  const located = { ...original, locationId: "USB-2" };
+  assert.equal(findMatchingPort([located], { ...modelOnly, locationId: "usb-2" }), located);
 });
 
 test("Protocol v2 negotiates 921600 baud, pipelines with W=16, and supports OOB pause/resume/abort without port close", async () => {
@@ -418,6 +422,41 @@ test("A stalled EXEC and a rejected checkpoint both stop the accepted tail befor
   assert.equal(fw.device.getSnapshot().drawCount, 1);
 });
 
+test("lost stop frames retry once, never report success without a confirmed abort", async (t) => {
+  for (const lostFrames of [1, 2]) {
+    const fw = new VirtualEsp32Firmware({}, { commandExecDelayMs: 150 });
+    const hub = new VirtualUsbHub(fw, "COM4");
+    const factory = hub.createPortFactory();
+    let attempts = 0;
+    const session = new SerialCommandSession("COM4", 115200, {
+      portFactory: (options) => {
+        const port = factory(options);
+        const write = port.write.bind(port);
+        port.write = (chunk, cb) => {
+          const frame = Buffer.isBuffer(chunk) ? new CobsFrameDecoder().push(chunk).frames[0] : null;
+          if (frame?.type === V2FrameType.CTRL && frame.payload[0] === V2CtrlOp.ABORT && ++attempts <= lostFrames) {
+            queueMicrotask(() => cb?.(null));
+            return true;
+          }
+          return write(chunk, cb);
+        };
+        return port;
+      },
+      controlLineSettleMs: 1, resetDetectWindowMs: 5, postBootSettleMs: 1, baudSwitchSettleMs: 5,
+    });
+    t.after(async () => { await session.close(); fw.hardReset(false); });
+    await assert.rejects(session.send(Array(8).fill("P"), {
+      ackTimeoutMs: 2000, retries: 0,
+      onProgress: ({ index }) => { if (index === 1) void session.sendControlOp(V2CtrlOp.ABORT); },
+    }), lostFrames === 1 ? /Execution stopped/u : /无法确认设备已经停笔/u);
+    assert.equal(attempts, 2);
+    if (lostFrames === 1) {
+      assert.equal(fw.queueDepth, 0);
+      assert.equal(fw.device.getSnapshot().drawCount, 1);
+    }
+  }
+});
+
 test("A new desktop instance can negotiate with an idle board left in v2", async () => {
   const fw = new VirtualEsp32Firmware();
   const hub = new VirtualUsbHub(fw, "COM4");
@@ -426,13 +465,15 @@ test("A new desktop instance can negotiate with an idle board left in v2", async
     helloTimeoutMs: 100,
   });
   const first = createSession();
-  await first.send(["P"], { ackTimeoutMs: 1000, retries: 1 });
+  await first.send(["P", "P", "P"], { ackTimeoutMs: 1000, retries: 1 });
   await first.close({ preserveDeviceSession: true });
   assert.equal(fw.currentBaud, 921600);
   const next = createSession();
   try {
     await next.send(["P"], { ackTimeoutMs: 1000, retries: 1 });
-    assert.equal(fw.device.getSnapshot().drawCount, 2);
+    assert.equal(fw.device.getSnapshot().drawCount, 4);
+    assert.equal(next.lastExecutedSeq, 1);
+    assert.equal(next.lastAckedSeq, 1);
     assert.equal(fw.stats.resets, 0);
   } finally {
     await next.close();

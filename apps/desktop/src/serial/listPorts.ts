@@ -65,8 +65,7 @@ export function findMatchingPort(
     if (pid && port.productId && normalizeIdToken(port.productId) !== pid) return false;
     if (serial) return normalizeIdToken(port.serialNumber) === serial;
     if (pnp) return normalizeIdToken(port.pnpId) === pnp;
-    if (location) return normalizeIdToken(port.locationId) === location;
-    return preferSerialPath(port.path) === preferSerialPath(target.path);
+    return location !== undefined && normalizeIdToken(port.locationId) === location;
   });
   return matches.length === 1 ? matches[0]! : null;
 }

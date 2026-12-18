@@ -264,6 +264,25 @@ test("Hot reconnect drains a long accepted queue exactly once before dispatching
   assert.equal(supervisor.snapshot().totalReconnects, 1);
 });
 
+test("A reused path and USB model alone cannot authorize a reconnect", async (t) => {
+  const fw = new VirtualEsp32Firmware({}, { commandExecDelayMs: 5, disconnectAtExecCounts: [1] });
+  const hub = new VirtualUsbHub(fw, "COM4");
+  const supervisor = new TransportSupervisor({
+    listPorts: async () => [{ path: "COM4", label: "USB", vendorId: "10c4", productId: "ea60" }],
+    reconnectGraceMs: 400,
+    sessionOptions: {
+      portFactory: hub.createPortFactory(), controlLineSettleMs: 1, resetDetectWindowMs: 5, baudSwitchSettleMs: 5,
+    },
+  });
+  t.after(() => supervisor.close());
+  await assert.rejects(
+    supervisor.send(["P", "P"], { path: "COM4", baudRate: 115200, ackTimeoutMs: 500, retries: 1 }),
+    /重新选择串口/u,
+  );
+  assert.equal(supervisor.snapshot().reconnectAttempts, 0);
+  assert.equal(supervisor.state, "FAILED");
+});
+
 test("A reboot or BT failure requires manual canvas re-entry before any replay", async () => {
   for (const faults of [{ rebootAtExecCounts: [2] }, { btDropAtExecCounts: [3] }]) {
     const fw = new VirtualEsp32Firmware({}, { commandExecDelayMs: 5, ...faults });
