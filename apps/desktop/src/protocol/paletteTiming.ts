@@ -2,6 +2,7 @@ import type { InputTiming } from "./timing.js";
 
 const COLOR_PALETTE_SLOT_COUNT = 9;
 const COLOR_PALETTE_RESET_TO_BOTTOM_STEPS = 18;
+const COLOR_PALETTE_FAST_RESET_HOLD_MS = 550;
 const COLOR_PALETTE_MENU_PRESS_DURATION_MS = 90;
 const COLOR_PALETTE_MENU_INPUT_DELAY_MS = 150;
 const COLOR_PALETTE_MENU_OPEN_SETTLE_MS = 180;
@@ -30,6 +31,7 @@ interface HsvColor {
 interface PaletteTimingOptions {
   includeTimeoutMargin?: boolean;
   basicPaletteState?: BasicPaletteTimingState;
+  fastPalette?: boolean;
 }
 
 export interface BasicPaletteTimingState {
@@ -116,6 +118,16 @@ function timeoutMargin(options: PaletteTimingOptions): number {
   return options.includeTimeoutMargin ? PALETTE_CONFIG_TIMEOUT_MARGIN_MS : 0;
 }
 
+function resolveMenuPressMs(timing?: InputTiming): number {
+  const press = timing?.menuPressMs ?? COLOR_PALETTE_MENU_PRESS_DURATION_MS;
+  const delay = timing?.menuInputDelayMs ?? COLOR_PALETTE_MENU_INPUT_DELAY_MS;
+  return press + delay;
+}
+
+function usesFastPalette(timing?: InputTiming, options?: PaletteTimingOptions): boolean {
+  return Boolean(options?.fastPalette ?? timing?.fastPalette);
+}
+
 export function createBasicPaletteTimingState(): BasicPaletteTimingState {
   return {
     slotRows: [...BASIC_COLOR_INITIAL_SLOT_ROWS],
@@ -140,14 +152,22 @@ export function updateBasicPaletteTimingState(
   state.slotCols[normalizedSlot] = clampBasicColorCol(targetCol);
 }
 
-export function estimatePaletteSlotSelectionDurationMs(slotIndex: number): number {
+export function estimatePaletteSlotSelectionDurationMs(
+  slotIndex: number,
+  timing?: InputTiming,
+  options: PaletteTimingOptions = {},
+): number {
   const normalizedSlot = clampPaletteSlotIndex(slotIndex);
-  const menuPressMs = COLOR_PALETTE_MENU_PRESS_DURATION_MS + COLOR_PALETTE_MENU_INPUT_DELAY_MS;
+  const menuPressMs = resolveMenuPressMs(timing);
+  const fast = usesFastPalette(timing, options);
+  const resetToBottomMs = fast
+    ? COLOR_PALETTE_FAST_RESET_HOLD_MS + (timing?.menuInputDelayMs ?? 45)
+    : COLOR_PALETTE_RESET_TO_BOTTOM_STEPS * menuPressMs;
 
   return (
     menuPressMs +
     COLOR_PALETTE_MENU_OPEN_SETTLE_MS +
-    COLOR_PALETTE_RESET_TO_BOTTOM_STEPS * menuPressMs +
+    resetToBottomMs +
     (COLOR_PALETTE_SLOT_COUNT - 1 - normalizedSlot) * menuPressMs
   );
 }
@@ -157,10 +177,10 @@ export function estimateColorSelectDurationMs(
   timing: InputTiming,
   options: PaletteTimingOptions = {},
 ): number {
-  const menuPressMs = COLOR_PALETTE_MENU_PRESS_DURATION_MS + COLOR_PALETTE_MENU_INPUT_DELAY_MS;
+  const menuPressMs = resolveMenuPressMs(timing);
 
   return (
-    estimatePaletteSlotSelectionDurationMs(slotIndex) +
+    estimatePaletteSlotSelectionDurationMs(slotIndex, timing, options) +
     2 * menuPressMs +
     timing.inputDelayMs +
     timeoutMargin(options)
@@ -178,22 +198,34 @@ export function estimatePaletteConfigDurationMs(
   const normalizedSlot = clampPaletteSlotIndex(slotIndex);
   const hsv = rgbToHsv(red, green, blue);
   const hueRatio = hsv.hue <= 0 ? 0 : (360 - hsv.hue) / 360;
-  const hueSteps = Math.round(hueRatio * COLOR_PALETTE_EDITOR_HUE_STEP_COUNT);
   const saturationSteps = scaleChannelToSteps(hsv.saturation, COLOR_PALETTE_EDITOR_SATURATION_STEP_COUNT);
   const valueDropSteps = scaleChannelToSteps(1 - hsv.value, COLOR_PALETTE_EDITOR_VALUE_STEP_COUNT);
   const generalPressMs = timing.buttonPressMs + timing.inputDelayMs;
-  const menuPressMs = COLOR_PALETTE_MENU_PRESS_DURATION_MS + COLOR_PALETTE_MENU_INPUT_DELAY_MS;
+  const menuPressMs = resolveMenuPressMs(timing);
+  const fast = usesFastPalette(timing, options);
+  const isGrayscale = saturationSteps === 0;
+  const hueSteps = fast && isGrayscale
+    ? 0
+    : Math.round(hueRatio * COLOR_PALETTE_EDITOR_HUE_STEP_COUNT);
+
+  // In fast v2 firmware, ZL hue reset overlaps concurrently with Left stick reset
+  // (3000ms >= 2500ms) and grayscale (S=0) skips ZL/ZR completely.
+  const editorResetMs = fast
+    ? (COLOR_PALETTE_EDITOR_RESET_UP_HOLD_MS + timing.inputDelayMs) +
+      (COLOR_PALETTE_EDITOR_RESET_LEFT_HOLD_MS + timing.inputDelayMs) +
+      (isGrayscale ? 0 : COLOR_PALETTE_EDITOR_HUE_RESET_SETTLE_MS)
+    : (COLOR_PALETTE_EDITOR_RESET_UP_HOLD_MS + timing.inputDelayMs) +
+      (COLOR_PALETTE_EDITOR_RESET_LEFT_HOLD_MS + timing.inputDelayMs) +
+      (COLOR_PALETTE_EDITOR_HUE_RESET_HOLD_MS + timing.inputDelayMs) +
+      COLOR_PALETTE_EDITOR_HUE_RESET_SETTLE_MS;
 
   return (
-    estimatePaletteSlotSelectionDurationMs(normalizedSlot) +
+    estimatePaletteSlotSelectionDurationMs(normalizedSlot, timing, options) +
     menuPressMs +
     COLOR_PALETTE_EDITOR_OPEN_SETTLE_MS +
     menuPressMs +
     BASIC_COLOR_TAB_SETTLE_MS +
-    (COLOR_PALETTE_EDITOR_RESET_UP_HOLD_MS + timing.inputDelayMs) +
-    (COLOR_PALETTE_EDITOR_RESET_LEFT_HOLD_MS + timing.inputDelayMs) +
-    (COLOR_PALETTE_EDITOR_HUE_RESET_HOLD_MS + timing.inputDelayMs) +
-    COLOR_PALETTE_EDITOR_HUE_RESET_SETTLE_MS +
+    editorResetMs +
     hueSteps * generalPressMs +
     (saturationSteps > 0
       ? saturationSteps * COLOR_PALETTE_EDITOR_MOVE_STEP_MS + timing.inputDelayMs
@@ -215,7 +247,7 @@ export function estimateBasicPaletteConfigDurationMs(
   const normalizedSlot = clampPaletteSlotIndex(slotIndex);
   const normalizedTargetRow = clampBasicColorRow(targetRow);
   const normalizedTargetCol = clampBasicColorCol(targetCol);
-  const menuPressMs = COLOR_PALETTE_MENU_PRESS_DURATION_MS + COLOR_PALETTE_MENU_INPUT_DELAY_MS;
+  const menuPressMs = resolveMenuPressMs(timing);
   const currentRows = options.basicPaletteState?.slotRows ?? BASIC_COLOR_INITIAL_SLOT_ROWS;
   const currentCols = options.basicPaletteState?.slotCols ?? BASIC_COLOR_INITIAL_SLOT_COLS;
   const currentRow = clampBasicColorRow(currentRows[normalizedSlot] ?? BASIC_COLOR_INITIAL_SLOT_ROWS[normalizedSlot] ?? 0);
@@ -224,7 +256,7 @@ export function estimateBasicPaletteConfigDurationMs(
     Math.abs(normalizedTargetRow - currentRow) + Math.abs(normalizedTargetCol - currentCol);
 
   return (
-    estimatePaletteSlotSelectionDurationMs(normalizedSlot) +
+    estimatePaletteSlotSelectionDurationMs(normalizedSlot, timing, options) +
     menuPressMs +
     COLOR_PALETTE_EDITOR_OPEN_SETTLE_MS +
     menuPressMs +

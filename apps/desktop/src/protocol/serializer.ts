@@ -4,9 +4,20 @@ export function serializeCommand(command: DrawCommand): string {
   switch (command.type) {
     case "inputConfig":
       return `CFG INPUT ${command.buttonPressMs} ${command.inputDelayMs} ${command.homeMs}`;
+    case "timing":
+      if (command.menuPressDuration !== undefined && command.menuInputDelay !== undefined) {
+        return `T ${command.buttonPressMs} ${command.inputDelayMs} ${command.menuPressDuration} ${command.menuInputDelay}`;
+      }
+      return `T ${command.buttonPressMs} ${command.inputDelayMs}`;
     case "home":
       return "H";
     case "move":
+      if (command.mode === "diagonal") {
+        return `M ${command.dx} ${command.dy} D`;
+      }
+      if (command.mode === "hold") {
+        return `M ${command.dx} ${command.dy} H`;
+      }
       return `M ${command.dx} ${command.dy}`;
     case "stick":
       return `STICK ${command.x} ${command.y} ${command.ms}`;
@@ -14,6 +25,8 @@ export function serializeCommand(command: DrawCommand): string {
       return command.stride && command.stride > 1
         ? `L ${command.dx} ${command.dy} ${command.stride}`
         : `L ${command.dx} ${command.dy}`;
+    case "poly":
+      return `POLY ${command.segments.map((segment) => `${segment.dir}${segment.steps}`).join(" ")}`;
     case "draw":
       return "P";
     case "press":

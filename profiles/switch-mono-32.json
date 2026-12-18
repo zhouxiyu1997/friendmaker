@@ -4,10 +4,10 @@
   "canvasWidth": 32,
   "canvasHeight": 32,
   "resizeMode": "contain",
-  "cellMoveDuration": 80,
-  "inputDelay": 100,
+  "cellMoveDuration": 45,
+  "inputDelay": 21,
   "homeDuration": 1800,
-  "buttonPressDuration": 100,
+  "buttonPressDuration": 24,
   "colorChangeDuration": 450,
   "ackTimeoutMs": 5000,
   "commandRetryCount": 1,
@@ -20,5 +20,13 @@
   "startTool": "pen",
   "startColorIndex": 0,
   "centerToTopLeftDx": 0,
-  "centerToTopLeftDy": 0
+  "centerToTopLeftDy": 0,
+  "turbo": {
+    "multiBrush": true,
+    "fastPalette": true,
+    "skipWhiteBackground": true,
+    "diagonalMove": false,
+    "continuousHoldMove": false,
+    "brushExitSettleMs": 3000
+  }
 }

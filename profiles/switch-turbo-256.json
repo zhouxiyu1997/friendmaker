@@ -1,0 +1,33 @@
+{
+  "profileName": "switch-turbo-256",
+  "baudRate": 115200,
+  "canvasWidth": 256,
+  "canvasHeight": 256,
+  "resizeMode": "contain",
+  "cellMoveDuration": 36,
+  "inputDelay": 18,
+  "homeDuration": 1800,
+  "buttonPressDuration": 18,
+  "colorChangeDuration": 450,
+  "ackTimeoutMs": 5000,
+  "commandRetryCount": 1,
+  "drawButton": "A",
+  "colorMode": "official",
+  "colorCount": 32,
+  "monoThreshold": 128,
+  "brushSize": 1,
+  "brushShape": "square",
+  "startCursor": "center",
+  "startTool": "pen",
+  "startColorIndex": 0,
+  "centerToTopLeftDx": 0,
+  "centerToTopLeftDy": 0,
+  "turbo": {
+    "multiBrush": true,
+    "fastPalette": true,
+    "skipWhiteBackground": true,
+    "diagonalMove": false,
+    "continuousHoldMove": false,
+    "brushExitSettleMs": 3000
+  }
+}

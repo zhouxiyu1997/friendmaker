@@ -195,8 +195,8 @@ test("/api/generate echoes timing overrides into commands and estimated runtime"
     body: JSON.stringify({
       imageDataUrl,
       previewScale: 1,
-      inputDelay: 30,
-      buttonPressDuration: 40,
+      inputDelay: 18,
+      buttonPressDuration: 18,
     }),
   });
   assert.equal(overrideResponse.ok, true);
@@ -211,12 +211,12 @@ test("/api/generate echoes timing overrides into commands and estimated runtime"
     stats: { estimatedRuntimeMs: number };
   };
 
-  assert.equal(defaultPayload.commands[0], "CFG INPUT 65 45 1800");
+  assert.equal(defaultPayload.commands[0], "CFG INPUT 24 21 1800");
   assert.equal(defaultPayload.profile.ackTimeoutMs, DEFAULT_ACK_TIMEOUT_MS);
-  assert.equal(overridePayload.commands[0], "CFG INPUT 40 30 1800");
+  assert.equal(overridePayload.commands[0], "CFG INPUT 18 18 1800");
   assert.equal(overridePayload.profile.ackTimeoutMs, DEFAULT_ACK_TIMEOUT_MS);
-  assert.equal(overridePayload.profile.inputDelay, 30);
-  assert.equal(overridePayload.profile.buttonPressDuration, 40);
+  assert.equal(overridePayload.profile.inputDelay, 18);
+  assert.equal(overridePayload.profile.buttonPressDuration, 18);
   assert.equal(overridePayload.profile.homeDuration, 1800);
   assert.ok(
     overridePayload.stats.estimatedRuntimeMs < defaultPayload.stats.estimatedRuntimeMs,
@@ -308,6 +308,8 @@ test("/api/generate can enable time-saving recenter strategy", async (t) => {
       width: 256,
       height: 1,
       brushSize: 1,
+      buttonPressDuration: 65,
+      inputDelay: 45,
       recenterStrategy: "time-saving",
     }),
   });

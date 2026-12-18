@@ -5,6 +5,46 @@ export type StartCursor = "center" | "top-left";
 export type DrawingTool = "pen" | "eraser" | "fill" | "stamp" | "text" | "shape";
 export type BrushSize = 1 | 3 | 7 | 13 | 19 | 27;
 export type BrushShape = "square" | "round";
+export type PolyDirection = "U" | "D" | "L" | "R" | "UR" | "UL" | "DR" | "DL";
+export type MoveMode = "discrete" | "diagonal" | "hold";
+
+export interface PolySegment {
+  dir: PolyDirection;
+  steps: number;
+}
+
+export interface TurboOptions {
+  multiBrush?: boolean;
+  fastPalette?: boolean;
+  skipWhiteBackground?: boolean;
+  diagonalMove?: boolean;
+  continuousHoldMove?: boolean;
+  brushExitSettleMs?: number;
+}
+
+export interface CommandCheckpoint {
+  commandIndex: number;
+  cursorX: number;
+  cursorY: number;
+  brushSize: BrushSize;
+  brushShape: BrushShape;
+  colorIndex: number;
+  activeSlot: number;
+}
+
+export interface PlannerStats {
+  strategy: string;
+  totalMoveSteps: number;
+  totalPaintSteps: number;
+  polyCount: number;
+  brushSwitchCount: number;
+  brushesUsed: BrushSize[];
+  paletteConfigCount: number;
+  colorSelectCount: number;
+  skippedWhitePixels: number;
+  overpaintEnabled: boolean;
+  multiBrushEnabled: boolean;
+}
 
 export interface RgbColor {
   r: number;
@@ -61,7 +101,10 @@ export interface DrawingProfile {
   startColorIndex: number;
   centerToTopLeftDx: number;
   centerToTopLeftDy: number;
+  turbo?: TurboOptions;
 }
+
+export type DeviceProfile = DrawingProfile;
 
 export interface PixelizationResult {
   pixelMap: PixelMap;
@@ -97,6 +140,7 @@ export interface ResumePlan {
   inputConfigCommand: string;
   initialCursor: CanvasPoint;
   segments: ResumeSegment[];
+  checkpoints?: CommandCheckpoint[];
 }
 
 export interface ProgressUpdate {

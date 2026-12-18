@@ -1,5 +1,21 @@
-import type { DrawingProfile, Pixel, PixelMap, ResumePlan, ResumeSegment } from "../types.js";
-import { buildAutomaticBrushSetupCommands } from "../brushBehavior.js";
+import type {
+  BrushSize,
+  CanvasPoint,
+  CommandCheckpoint,
+  DrawingProfile,
+  MoveMode,
+  Pixel,
+  PixelMap,
+  PlannerStats,
+  ResumePlan,
+  ResumeSegment,
+} from "../types.js";
+import {
+  BRUSH_PICKER_EXIT_SETTLE_MS,
+  buildAutomaticBrushSetupCommands,
+  buildBrushSwitchCommands,
+  estimateBrushSwitchDurationMs,
+} from "../brushBehavior.js";
 import {
   createBrushGrid,
   gridCellToCanvasCenter,
@@ -18,11 +34,11 @@ import {
   moveCommand,
   paletteConfigCommand,
   pressButtonCommand,
-  type DrawCommand,
   stickCommand,
   waitCommand,
+  type DrawCommand,
 } from "../protocol/commands.js";
-import { getLineCommandMetrics } from "../protocol/lineMetrics.js";
+import { getLineCommandMetrics, getPolyCommandMetrics } from "../protocol/lineMetrics.js";
 import {
   createBasicPaletteTimingState,
   estimateBasicPaletteConfigDurationMs,
@@ -32,6 +48,18 @@ import {
   updateBasicPaletteTimingState,
 } from "../protocol/paletteTiming.js";
 import { serializeCommand, serializeCommands } from "../protocol/serializer.js";
+import type { InputTiming } from "../protocol/timing.js";
+import {
+  decomposeColorMultiBrush,
+  emitDirectedStrokesWithChaining,
+  emitPolylineSegments,
+  expandPixelMapToCanvas,
+  orderStrokes2Opt,
+  resolveMoveMode,
+  traceContinuousPolylinesB1,
+  type DirectedStroke,
+} from "./multiBrush.js";
+import { buildFastPaletteSchedule } from "./paletteScheduler.js";
 
 export type PathStrategy = "scanline" | "nearest";
 export type RecenterStrategy = "off" | "time-saving";
@@ -48,6 +76,12 @@ export interface GeneratedScanlinePlan {
   commands: DrawCommand[];
   resumePlan: ResumePlan;
   recenterStats: RecenterStats;
+  checkpoints: CommandCheckpoint[];
+  plannerStats: PlannerStats;
+}
+
+export interface ScanlinePlanOptions {
+  hasDrawingMask?: boolean;
 }
 
 const PALETTE_SLOT_COUNT = 9;
@@ -57,6 +91,9 @@ const RECENTER_STICK_HOLD_MS = 2_000;
 const RECENTER_RELEASE_SETTLE_WAIT_MS = 1_000;
 const RECENTER_UI_SETTLE_WAIT_MS = 500;
 const COLOR_SELECT_CANVAS_SETTLE_WAIT_MS = 500;
+const HOLD_MOVE_MIN_STEPS = 10;
+const HOLD_MOVE_MS_PER_STEP = 17;
+const HOLD_MOVE_OVERHEAD_MS = 45;
 const NEIGHBOR_OFFSETS = [
   { dx: 1, dy: 0 },
   { dx: -1, dy: 0 },
@@ -91,27 +128,6 @@ function groupPixelsByColor(pixelMap: PixelMap): Map<number, Pixel[]> {
   return byColor;
 }
 
-function getLegacyScanlinePixels(pixels: Pixel[]): Pixel[] {
-  if (pixels.length === 0) return [];
-
-  const rowsByY = new Map<number, Pixel[]>();
-  for (const p of pixels) {
-    let row = rowsByY.get(p.y);
-    if (!row) {
-      row = [];
-      rowsByY.set(p.y, row);
-    }
-    row.push(p);
-  }
-
-  const sortedY = [...rowsByY.keys()].sort((a, b) => a - b);
-  return sortedY.flatMap((y) => {
-    const row = rowsByY.get(y)!;
-    const sorted = [...row].sort((a, b) => a.x - b.x);
-    return y % 2 === 0 ? sorted : sorted.reverse();
-  });
-}
-
 function pixelKey(point: { x: number; y: number }): string {
   return `${point.x},${point.y}`;
 }
@@ -134,10 +150,12 @@ function buildSerpentineRows(pixels: Pixel[], fromBottom = false): Pixel[] {
     sortedRows.reverse();
   }
 
-  return sortedRows.flatMap(([rowNumber, row]) => {
+  // Use sorted row index parity (not absolute y parity!) so sparse even-row
+  // images maintain proper serpentine alternation without full-width returns.
+  return sortedRows.flatMap(([, row], rowIndex) => {
     const sorted = [...row].sort((left, right) => left.x - right.x);
 
-    if (rowNumber % 2 === 0) {
+    if (rowIndex % 2 === 0) {
       return sorted;
     }
 
@@ -341,7 +359,7 @@ function getOrderedPixelsForColor(
   pixelsByColor: Map<number, Pixel[]>,
   colorIndex: number,
   current: { x: number; y: number },
-  profile: DrawingProfile,
+  _profile: DrawingProfile,
   grid: BrushGrid,
   pathStrategy: PathStrategy,
 ): Pixel[] {
@@ -434,7 +452,6 @@ function findOptimalComponentOrder(
     return chooseBestSerpentineOrder(components[0] ?? [], current, grid);
   }
 
-  // Pre-compute top-down and bottom-up serpentine rows for each component
   const precomputed = components.map((comp) => ({
     topDown: buildSerpentineRows(comp, false),
     bottomUp: buildSerpentineRows(comp, true),
@@ -579,16 +596,15 @@ function createRecenterPlanner(
   };
 }
 
-function moveTo(
+function moveToCanvasPoint(
   commands: DrawCommand[],
-  current: { x: number; y: number },
-  target: { x: number; y: number },
-  grid: BrushGrid,
+  current: CanvasPoint,
+  canvasTarget: CanvasPoint,
   recenterPlanner: RecenterPlanner,
-  options: { allowRecenter?: boolean } = {},
-): { x: number; y: number } {
-  const canvasTarget = toCanvasPosition(target, grid);
+  options: { allowRecenter?: boolean; moveMode?: MoveMode } = {},
+): CanvasPoint {
   const allowRecenter = options.allowRecenter ?? true;
+  const moveMode = options.moveMode ?? "discrete";
   let moveOrigin = current;
 
   if (allowRecenter && recenterPlanner.strategy === "time-saving") {
@@ -613,8 +629,24 @@ function moveTo(
     return canvasTarget;
   }
 
-  commands.push(moveCommand(dx, dy));
+  const effectiveMode: MoveMode =
+    moveMode === "hold" && Math.abs(dx) + Math.abs(dy) < HOLD_MOVE_MIN_STEPS
+      ? "discrete"
+      : moveMode;
+  commands.push(moveCommand(dx, dy, effectiveMode));
   return canvasTarget;
+}
+
+function moveTo(
+  commands: DrawCommand[],
+  current: { x: number; y: number },
+  target: { x: number; y: number },
+  grid: BrushGrid,
+  recenterPlanner: RecenterPlanner,
+  options: { allowRecenter?: boolean; moveMode?: MoveMode } = {},
+): { x: number; y: number } {
+  const canvasTarget = toCanvasPosition(target, grid);
+  return moveToCanvasPoint(commands, current, canvasTarget, recenterPlanner, options);
 }
 
 function estimateTravelDistance(
@@ -712,7 +744,9 @@ function appendPixelRun(
   profile: DrawingProfile,
   grid: BrushGrid,
   recenterPlanner: RecenterPlanner,
-  options: { allowInitialRecenter?: boolean } = {},
+  checkpoints: CommandCheckpoint[],
+  state: { colorIndex: number; activeSlot: number },
+  options: { allowInitialRecenter?: boolean; moveMode?: MoveMode } = {},
 ): { position: { x: number; y: number }; paintCommandIndex: number | null } {
   const firstPixel = run[0];
   const lastPixel = run[run.length - 1];
@@ -721,10 +755,21 @@ function appendPixelRun(
     return { position: current, paintCommandIndex: null };
   }
 
-  moveTo(commands, current, firstPixel, grid, recenterPlanner, {
+  const startPos = moveTo(commands, current, firstPixel, grid, recenterPlanner, {
     allowRecenter: options.allowInitialRecenter ?? true,
+    ...(options.moveMode !== undefined ? { moveMode: options.moveMode } : {}),
   });
   const paintCommandIndex = commands.length;
+
+  checkpoints.push({
+    commandIndex: paintCommandIndex,
+    cursorX: startPos.x,
+    cursorY: startPos.y,
+    brushSize: profile.brushSize,
+    brushShape: profile.brushShape,
+    colorIndex: state.colorIndex,
+    activeSlot: state.activeSlot,
+  });
 
   if (run.length === 1) {
     commands.push(drawCommand(profile.drawButton));
@@ -752,7 +797,9 @@ function appendOrderedPixels(
   profile: DrawingProfile,
   grid: BrushGrid,
   recenterPlanner: RecenterPlanner,
-  options: { allowInitialRecenter?: boolean } = {},
+  checkpoints: CommandCheckpoint[],
+  state: { colorIndex: number; activeSlot: number },
+  options: { allowInitialRecenter?: boolean; moveMode?: MoveMode } = {},
 ): { position: { x: number; y: number }; firstPaintCommandIndex: number | null } {
   let currentPosition = current;
   let run: Pixel[] = [];
@@ -772,7 +819,12 @@ function appendOrderedPixels(
       profile,
       grid,
       recenterPlanner,
-      { allowInitialRecenter: !isFirstRun || (options.allowInitialRecenter ?? true) },
+      checkpoints,
+      state,
+      {
+        allowInitialRecenter: !isFirstRun || (options.allowInitialRecenter ?? true),
+        ...(options.moveMode !== undefined ? { moveMode: options.moveMode } : {}),
+      },
     );
     currentPosition = appendedRun.position;
     firstPaintCommandIndex ??= appendedRun.paintCommandIndex;
@@ -787,7 +839,12 @@ function appendOrderedPixels(
     profile,
     grid,
     recenterPlanner,
-    { allowInitialRecenter: !isFirstRun || (options.allowInitialRecenter ?? true) },
+    checkpoints,
+    state,
+    {
+      allowInitialRecenter: !isFirstRun || (options.allowInitialRecenter ?? true),
+      ...(options.moveMode !== undefined ? { moveMode: options.moveMode } : {}),
+    },
   );
   firstPaintCommandIndex ??= appendedRun.paintCommandIndex;
   return {
@@ -821,12 +878,15 @@ function appendResumeSegment(
   profile: DrawingProfile,
   grid: BrushGrid,
   recenterPlanner: RecenterPlanner,
+  checkpoints: CommandCheckpoint[],
   meta: {
     segmentIndex: number;
+    colorIndex: number;
     colorHex: string | null;
     slotIndex: number | null;
     resumePrefixCommands: DrawCommand[];
     allowInitialRecenter?: boolean;
+    moveMode?: MoveMode;
   },
 ): { x: number; y: number } {
   const firstPixel = orderedPixels[0];
@@ -843,7 +903,12 @@ function appendResumeSegment(
     profile,
     grid,
     recenterPlanner,
-    { allowInitialRecenter: meta.allowInitialRecenter ?? true },
+    checkpoints,
+    { colorIndex: meta.colorIndex, activeSlot: meta.slotIndex ?? profile.startColorIndex },
+    {
+      allowInitialRecenter: meta.allowInitialRecenter ?? true,
+      ...(meta.moveMode !== undefined ? { moveMode: meta.moveMode } : {}),
+    },
   );
 
   resumeSegments.push({
@@ -860,17 +925,457 @@ function appendResumeSegment(
   return appendedPixels.position;
 }
 
+function computePlannerStats(
+  commands: readonly DrawCommand[],
+  meta: {
+    strategy: string;
+    brushesUsed: Set<BrushSize>;
+    brushSwitchCount: number;
+    skippedWhitePixels: number;
+    overpaintEnabled: boolean;
+    multiBrushEnabled: boolean;
+  },
+): PlannerStats {
+  let totalMoveSteps = 0;
+  let totalPaintSteps = 0;
+  let polyCount = 0;
+  let paletteConfigCount = 0;
+  let colorSelectCount = 0;
+
+  for (const cmd of commands) {
+    switch (cmd.type) {
+      case "move":
+        totalMoveSteps +=
+          cmd.mode === "diagonal"
+            ? Math.max(Math.abs(cmd.dx), Math.abs(cmd.dy))
+            : Math.abs(cmd.dx) + Math.abs(cmd.dy);
+        break;
+      case "line":
+        totalPaintSteps += getLineCommandMetrics(cmd.dx, cmd.dy, cmd.stride ?? 1).actionCount;
+        break;
+      case "poly":
+        polyCount += 1;
+        totalPaintSteps += getPolyCommandMetrics(cmd.segments).actionCount;
+        break;
+      case "draw":
+        totalPaintSteps += 1;
+        break;
+      case "paletteConfig":
+      case "basicPaletteConfig":
+        paletteConfigCount += 1;
+        break;
+      case "color":
+        colorSelectCount += 1;
+        break;
+      default:
+        break;
+    }
+  }
+
+  return {
+    strategy: meta.strategy,
+    totalMoveSteps,
+    totalPaintSteps,
+    polyCount,
+    brushSwitchCount: meta.brushSwitchCount,
+    brushesUsed: Array.from(meta.brushesUsed).sort((a, b) => b - a),
+    paletteConfigCount,
+    colorSelectCount,
+    skippedWhitePixels: meta.skippedWhitePixels,
+    overpaintEnabled: meta.overpaintEnabled,
+    multiBrushEnabled: meta.multiBrushEnabled,
+  };
+}
+
+function generateTurboPlan(
+  pixelMap: PixelMap,
+  profile: DrawingProfile,
+  recenterStrategy: RecenterStrategy,
+  options: ScanlinePlanOptions,
+): GeneratedScanlinePlan {
+  const turbo = profile.turbo ?? {};
+  const multiBrushEnabled = Boolean(turbo.multiBrush) && profile.brushShape === "square";
+  const fastPaletteEnabled = Boolean(turbo.fastPalette);
+  const skipWhiteBackground =
+    Boolean(turbo.skipWhiteBackground) && !options.hasDrawingMask;
+  const moveMode = resolveMoveMode(profile);
+  const useChebyshev = moveMode === "diagonal";
+  const brushExitSettleMs = turbo.brushExitSettleMs ?? BRUSH_PICKER_EXIT_SETTLE_MS;
+
+  const commands: DrawCommand[] = [];
+  const resumeSegments: ResumeSegment[] = [];
+  const checkpoints: CommandCheckpoint[] = [];
+  const recenterPlanner = createRecenterPlanner(profile, recenterStrategy);
+  const brushesUsed = new Set<BrushSize>();
+  let brushSwitchCount = 0;
+
+  const inputConfig = inputConfigCommand(
+    profile.buttonPressDuration,
+    profile.inputDelay,
+    profile.homeDuration,
+  );
+  commands.push(inputConfig);
+
+  let current: CanvasPoint = { x: 0, y: 0 };
+  if (shouldStartFromCanvasCenter(profile)) {
+    current = {
+      x: Math.floor(profile.canvasWidth / 2),
+      y: Math.floor(profile.canvasHeight / 2),
+    };
+  } else {
+    const startOffset = resolveStartOffset(profile);
+    if (startOffset) {
+      commands.push(moveCommand(startOffset.dx, startOffset.dy, moveMode));
+    } else {
+      commands.push(homeCommand());
+    }
+  }
+  const initialCursor = { ...current };
+
+  const target = expandPixelMapToCanvas(pixelMap, profile, {
+    skipWhiteBackground,
+  });
+
+  const rawColors = Array.from(target.countByColorIndex.entries()).map(
+    ([colorIndex, pixelCount]) => ({
+      colorIndex,
+      colorHex: target.hexByColorIndex.get(colorIndex) ?? "#000000",
+      pixelCount,
+    }),
+  );
+
+  if (rawColors.length === 0) {
+    // Preserve initial brush setup for empty canvases so command envelope stays consistent.
+    commands.push(
+      ...buildBrushSwitchCommands(profile, { exitSettleMs: brushExitSettleMs }),
+    );
+    brushesUsed.add(profile.brushSize);
+    brushSwitchCount += 1;
+    commands.push(endCommand());
+    return {
+      commands,
+      recenterStats: recenterPlanner.stats,
+      checkpoints,
+      plannerStats: computePlannerStats(commands, {
+        strategy: "turbo-multi-brush",
+        brushesUsed,
+        brushSwitchCount,
+        skippedWhitePixels: target.skippedWhitePixels,
+        overpaintEnabled: true,
+        multiBrushEnabled,
+      }),
+      resumePlan: {
+        inputConfigCommand: serializeCommand(inputConfig),
+        initialCursor,
+        segments: resumeSegments,
+        checkpoints,
+      },
+    };
+  }
+
+  const stepMs = Math.max(1, profile.buttonPressDuration + profile.inputDelay);
+  const avgBrushSwitchMs = estimateBrushSwitchDurationMs(
+    { brushSize: 27, brushShape: "square" },
+    stepMs,
+    { exitSettleMs: brushExitSettleMs },
+  );
+  const switchPenaltySteps = Math.max(20, Math.ceil(avgBrushSwitchMs / stepMs));
+
+  const schedule = fastPaletteEnabled
+    ? buildFastPaletteSchedule(rawColors, profile.colorMode, profile.startColorIndex)
+    : buildLegacyOrderedSchedule(rawColors, profile);
+
+  if (schedule.needsBasicPaletteReset) {
+    commands.push(basicPaletteResetCommand());
+  }
+
+  const rankByColorIndex = new Map<number, number>(
+    schedule.entries.map((entry) => [entry.colorIndex, entry.painterRank]),
+  );
+
+  let currentBrush: BrushSize | null = null;
+  let segmentIndex = 0;
+
+  for (const entry of schedule.entries) {
+    // Build required mask and Painter's Algorithm allowed mask (current + future colors).
+    const reqMask = new Uint8Array(target.width * target.height);
+    const allowMask = new Uint8Array(target.width * target.height);
+
+    for (let i = 0; i < target.colorGrid.length; i += 1) {
+      const cellColor = target.colorGrid[i]!;
+      if (cellColor === entry.colorIndex) {
+        reqMask[i] = 1;
+        allowMask[i] = 1;
+      } else if (cellColor >= 0) {
+        const cellRank = rankByColorIndex.get(cellColor);
+        if (cellRank !== undefined && cellRank > entry.painterRank) {
+          allowMask[i] = 1;
+        }
+      }
+    }
+
+    const layers = decomposeColorMultiBrush(reqMask, allowMask, target.width, target.height, {
+      minBrushSize: profile.brushSize,
+      currentBrush,
+      switchPenaltySteps,
+      multiBrushEnabled,
+    });
+
+    if (layers.length === 0) {
+      continue;
+    }
+
+    // Activate color before painting this layer.
+    const didSelectColor = entry.activateCommands.length > 0;
+    if (didSelectColor) {
+      commands.push(...entry.activateCommands);
+      if (!fastPaletteEnabled) {
+        commands.push(waitCommand(COLOR_SELECT_CANVAS_SETTLE_WAIT_MS));
+      }
+    }
+
+    let firstCanvasPosition: CanvasPoint | null = null;
+    let firstPaintCommandIndex: number | null = null;
+    let firstLayerBrush: BrushSize = layers[0]!.brushSize;
+    let isFirstStrokeOfColor = true;
+
+    for (const layer of layers) {
+      if (currentBrush !== layer.brushSize) {
+        commands.push(
+          ...buildBrushSwitchCommands(
+            { brushSize: layer.brushSize, brushShape: profile.brushShape },
+            { exitSettleMs: brushExitSettleMs },
+          ),
+        );
+        currentBrush = layer.brushSize;
+        brushesUsed.add(layer.brushSize);
+        brushSwitchCount += 1;
+      }
+
+      if (layer.brushSize === 1 && layer.b1Mask) {
+        const chains = traceContinuousPolylinesB1(
+          layer.b1Mask,
+          target.width,
+          target.height,
+          current,
+          useChebyshev,
+        );
+
+        for (const chain of chains) {
+          const startPoint: CanvasPoint = { x: chain.startX, y: chain.startY };
+          if (!firstCanvasPosition) {
+            firstCanvasPosition = startPoint;
+          }
+
+          current = moveToCanvasPoint(commands, current, startPoint, recenterPlanner, {
+            allowRecenter: !isFirstStrokeOfColor || !didSelectColor,
+            moveMode,
+          });
+          isFirstStrokeOfColor = false;
+
+          const paintIndex = commands.length;
+          firstPaintCommandIndex ??= paintIndex;
+          checkpoints.push({
+            commandIndex: paintIndex,
+            cursorX: current.x,
+            cursorY: current.y,
+            brushSize: layer.brushSize,
+            brushShape: profile.brushShape,
+            colorIndex: entry.colorIndex,
+            activeSlot: entry.slotIndex,
+          });
+
+          emitPolylineSegments(commands, chain.segments, profile);
+          current = { x: chain.endX, y: chain.endY };
+        }
+      } else if (layer.strokes && layer.strokes.length > 0) {
+        const orderedStrokes = orderStrokes2Opt(layer.strokes, current, useChebyshev);
+        if (!firstCanvasPosition && orderedStrokes[0]) {
+          firstCanvasPosition = { x: orderedStrokes[0].x0, y: orderedStrokes[0].y0 };
+        }
+
+        current = emitDirectedStrokesWithChaining(
+          commands,
+          orderedStrokes,
+          current,
+          profile,
+          moveMode,
+          (from, to, mode) => {
+            moveToCanvasPoint(commands, from, to, recenterPlanner, {
+              allowRecenter: !isFirstStrokeOfColor || !didSelectColor,
+              moveMode: mode,
+            });
+            isFirstStrokeOfColor = false;
+          },
+          (startPos, _endPos, commandIdxBeforePaint) => {
+            firstPaintCommandIndex ??= commandIdxBeforePaint;
+            checkpoints.push({
+              commandIndex: commandIdxBeforePaint,
+              cursorX: startPos.x,
+              cursorY: startPos.y,
+              brushSize: layer.brushSize,
+              brushShape: profile.brushShape,
+              colorIndex: entry.colorIndex,
+              activeSlot: entry.slotIndex,
+            });
+          },
+        );
+      }
+    }
+
+    if (firstCanvasPosition) {
+      const recoveryBrushCmds = buildBrushSwitchCommands(
+        { brushSize: firstLayerBrush, brushShape: profile.brushShape },
+        { exitSettleMs: brushExitSettleMs },
+      );
+      const recoveryPrefix: DrawCommand[] = [
+        ...recoveryBrushCmds,
+        ...(schedule.needsBasicPaletteReset ? [basicPaletteResetCommand()] : []),
+        ...entry.recoveryActivateCommands,
+      ];
+
+      resumeSegments.push({
+        segmentIndex,
+        label: buildResumeLabel(
+          profile,
+          segmentIndex,
+          entry.colorHex,
+          profile.colorMode === "mono" ? null : entry.slotIndex,
+        ),
+        colorHex: entry.colorHex,
+        slotIndex: profile.colorMode === "mono" ? null : entry.slotIndex,
+        resumePrefixCommands: serializeCommands(recoveryPrefix),
+        firstCanvasPosition,
+        bodyStartCommandIndex: firstPaintCommandIndex ?? commands.length,
+        commandEndExclusive: commands.length,
+      });
+      segmentIndex += 1;
+    }
+  }
+
+  commands.push(endCommand());
+
+  // Deduplicate and sort checkpoints monotonically by commandIndex.
+  const dedupCheckpoints: CommandCheckpoint[] = [];
+  let lastCheckpointIndex = -1;
+  for (const cp of checkpoints) {
+    if (cp.commandIndex > lastCheckpointIndex) {
+      dedupCheckpoints.push(cp);
+      lastCheckpointIndex = cp.commandIndex;
+    }
+  }
+
+  return {
+    commands,
+    recenterStats: recenterPlanner.stats,
+    checkpoints: dedupCheckpoints,
+    plannerStats: computePlannerStats(commands, {
+      strategy: multiBrushEnabled ? "turbo-multi-brush" : "turbo-polyline",
+      brushesUsed,
+      brushSwitchCount,
+      skippedWhitePixels: target.skippedWhitePixels,
+      overpaintEnabled: true,
+      multiBrushEnabled,
+    }),
+    resumePlan: {
+      inputConfigCommand: serializeCommand(inputConfig),
+      initialCursor,
+      segments: resumeSegments,
+      checkpoints: dedupCheckpoints,
+    },
+  };
+}
+
+function buildLegacyOrderedSchedule(
+  rawColors: ReadonlyArray<{ colorIndex: number; colorHex: string; pixelCount: number }>,
+  profile: DrawingProfile,
+) {
+  const sorted = [...rawColors].sort((a, b) => a.colorIndex - b.colorIndex);
+  if (profile.colorMode === "mono") {
+    const primary = sorted[0]!;
+    const activate = profile.startColorIndex === 0 ? [] : [colorCommand(profile.startColorIndex)];
+    return {
+      needsBasicPaletteReset: false,
+      entries: [
+        {
+          colorIndex: primary.colorIndex,
+          colorHex: primary.colorHex,
+          pixelCount: primary.pixelCount,
+          painterRank: 0,
+          slotIndex: profile.startColorIndex,
+          activateCommands: activate,
+          recoveryActivateCommands: activate,
+          usesBasicPalette: false,
+        },
+      ],
+    };
+  }
+
+  const entries = sorted.map((c, idx) => {
+    const slotIndex = idx % PALETTE_SLOT_COUNT;
+    if (profile.colorMode === "official") {
+      const cell = officialPaletteCellFromIndex(c.colorIndex);
+      const cfg = basicPaletteConfigCommand(slotIndex, cell.row, cell.col);
+      return {
+        colorIndex: c.colorIndex,
+        colorHex: c.colorHex,
+        pixelCount: c.pixelCount,
+        painterRank: idx,
+        slotIndex,
+        activateCommands: [cfg, colorCommand(slotIndex)],
+        recoveryActivateCommands: [cfg, colorCommand(slotIndex)],
+        usesBasicPalette: true,
+        officialCell: { row: cell.row, col: cell.col },
+      };
+    }
+
+    const cfg = paletteConfigCommand(slotIndex, c.colorHex);
+    return {
+      colorIndex: c.colorIndex,
+      colorHex: c.colorHex,
+      pixelCount: c.pixelCount,
+      painterRank: idx,
+      slotIndex,
+      activateCommands: [cfg, colorCommand(slotIndex)],
+      recoveryActivateCommands: [cfg, colorCommand(slotIndex)],
+      usesBasicPalette: false,
+    };
+  });
+
+  return {
+    needsBasicPaletteReset: profile.colorMode === "official",
+    entries,
+  };
+}
+
 export function generateScanlinePlan(
   pixelMap: PixelMap,
   profile: DrawingProfile,
   pathStrategy: PathStrategy = "scanline",
   recenterStrategy: RecenterStrategy = "off",
+  options: ScanlinePlanOptions = {},
 ): GeneratedScanlinePlan {
+  // Use the full Turbo Multi-Brush / Fast Palette / 2D Polyline planner whenever
+  // profile.turbo is configured (default in DEFAULT_PROFILE and all profiles/*.json!).
+  if (
+    profile.turbo &&
+    (profile.turbo.multiBrush ||
+      profile.turbo.fastPalette ||
+      profile.turbo.skipWhiteBackground ||
+      profile.turbo.diagonalMove ||
+      profile.turbo.continuousHoldMove)
+  ) {
+    return generateTurboPlan(pixelMap, profile, recenterStrategy, options);
+  }
+
   const commands: DrawCommand[] = [];
   const grid = createBrushGrid(profile);
   const recenterPlanner = createRecenterPlanner(profile, recenterStrategy);
   const resumeSegments: ResumeSegment[] = [];
+  const checkpoints: CommandCheckpoint[] = [];
   const brushSetupCommands = buildAutomaticBrushSetupCommands(profile);
+  const moveMode = resolveMoveMode(profile);
+  const brushesUsed = new Set<BrushSize>([profile.brushSize]);
   let current = { x: 0, y: 0 };
   let segmentIndex = 0;
 
@@ -890,7 +1395,7 @@ export function generateScanlinePlan(
   } else {
     const startOffset = resolveStartOffset(profile);
     if (startOffset) {
-      commands.push(moveCommand(startOffset.dx, startOffset.dy));
+      commands.push(moveCommand(startOffset.dx, startOffset.dy, moveMode));
     } else {
       commands.push(homeCommand());
     }
@@ -898,7 +1403,6 @@ export function generateScanlinePlan(
 
   const initialCursor = { ...current };
 
-  // Pre-group pixels by color to avoid repeated full-map scans
   const pixelsByColor = groupPixelsByColor(pixelMap);
 
   if (profile.colorMode === "mono") {
@@ -915,7 +1419,14 @@ export function generateScanlinePlan(
         didSelectColor = true;
       }
 
-      const orderedPixels = getOrderedPixelsForColor(pixelsByColor, colorIndex, current, profile, grid, pathStrategy);
+      const orderedPixels = getOrderedPixelsForColor(
+        pixelsByColor,
+        colorIndex,
+        current,
+        profile,
+        grid,
+        pathStrategy,
+      );
       current = appendResumeSegment(
         commands,
         resumeSegments,
@@ -924,8 +1435,10 @@ export function generateScanlinePlan(
         profile,
         grid,
         recenterPlanner,
+        checkpoints,
         {
           segmentIndex,
+          colorIndex,
           colorHex: orderedPixels[0]?.colorHex ?? null,
           slotIndex: null,
           resumePrefixCommands: [
@@ -938,6 +1451,7 @@ export function generateScanlinePlan(
                 ]),
           ],
           allowInitialRecenter: !didSelectColor,
+          moveMode,
         },
       );
       segmentIndex += 1;
@@ -964,7 +1478,14 @@ export function generateScanlinePlan(
           didSelectColor = true;
         }
 
-        const orderedPixels = getOrderedPixelsForColor(pixelsByColor, color.colorIndex, current, profile, grid, pathStrategy);
+        const orderedPixels = getOrderedPixelsForColor(
+          pixelsByColor,
+          color.colorIndex,
+          current,
+          profile,
+          grid,
+          pathStrategy,
+        );
         current = appendResumeSegment(
           commands,
           resumeSegments,
@@ -973,8 +1494,10 @@ export function generateScanlinePlan(
           profile,
           grid,
           recenterPlanner,
+          checkpoints,
           {
             segmentIndex,
+            colorIndex: color.colorIndex,
             colorHex: color.colorHex,
             slotIndex,
             resumePrefixCommands: [
@@ -984,6 +1507,7 @@ export function generateScanlinePlan(
               waitCommand(COLOR_SELECT_CANVAS_SETTLE_WAIT_MS),
             ],
             allowInitialRecenter: !didSelectColor,
+            moveMode,
           },
         );
         segmentIndex += 1;
@@ -1018,7 +1542,14 @@ export function generateScanlinePlan(
           didSelectColor = true;
         }
 
-        const orderedPixels = getOrderedPixelsForColor(pixelsByColor, color.colorIndex, current, profile, grid, pathStrategy);
+        const orderedPixels = getOrderedPixelsForColor(
+          pixelsByColor,
+          color.colorIndex,
+          current,
+          profile,
+          grid,
+          pathStrategy,
+        );
         current = appendResumeSegment(
           commands,
           resumeSegments,
@@ -1027,8 +1558,10 @@ export function generateScanlinePlan(
           profile,
           grid,
           recenterPlanner,
+          checkpoints,
           {
             segmentIndex,
+            colorIndex: color.colorIndex,
             colorHex: color.colorHex,
             slotIndex,
             resumePrefixCommands: [
@@ -1039,6 +1572,7 @@ export function generateScanlinePlan(
               waitCommand(COLOR_SELECT_CANVAS_SETTLE_WAIT_MS),
             ],
             allowInitialRecenter: !didSelectColor,
+            moveMode,
           },
         );
         segmentIndex += 1;
@@ -1047,13 +1581,24 @@ export function generateScanlinePlan(
   }
 
   commands.push(endCommand());
+
   return {
     commands,
     recenterStats: recenterPlanner.stats,
+    checkpoints,
+    plannerStats: computePlannerStats(commands, {
+      strategy: pathStrategy,
+      brushesUsed,
+      brushSwitchCount: 1,
+      skippedWhitePixels: 0,
+      overpaintEnabled: false,
+      multiBrushEnabled: false,
+    }),
     resumePlan: {
       inputConfigCommand: serializeCommand(inputConfig),
       initialCursor,
       segments: resumeSegments,
+      checkpoints,
     },
   };
 }
@@ -1063,15 +1608,18 @@ export function generateScanlineCommands(
   profile: DrawingProfile,
   pathStrategy: PathStrategy = "scanline",
   recenterStrategy: RecenterStrategy = "off",
+  options: ScanlinePlanOptions = {},
 ): DrawCommand[] {
-  return generateScanlinePlan(pixelMap, profile, pathStrategy, recenterStrategy).commands;
+  return generateScanlinePlan(pixelMap, profile, pathStrategy, recenterStrategy, options).commands;
 }
 
 export function estimateRuntimeMs(commands: DrawCommand[], profile: DrawingProfile): number {
-  let timing = {
+  const fastPalette = Boolean(profile.turbo?.fastPalette);
+  let timing: InputTiming = {
     buttonPressMs: profile.buttonPressDuration,
     inputDelayMs: profile.inputDelay,
     homeMs: profile.homeDuration,
+    ...(fastPalette ? { menuPressMs: 40, menuInputDelayMs: 45, fastPalette: true } : {}),
   };
   const basicPaletteState = createBasicPaletteTimingState();
 
@@ -1079,58 +1627,89 @@ export function estimateRuntimeMs(commands: DrawCommand[], profile: DrawingProfi
     switch (command.type) {
       case "inputConfig":
         timing = {
+          ...timing,
           buttonPressMs: command.buttonPressMs,
           inputDelayMs: command.inputDelayMs,
           homeMs: command.homeMs,
         };
         return total;
+      case "timing":
+        timing = {
+          ...timing,
+          buttonPressMs: command.buttonPressMs,
+          inputDelayMs: command.inputDelayMs,
+          ...(command.menuPressDuration !== undefined
+            ? { menuPressMs: command.menuPressDuration }
+            : {}),
+          ...(command.menuInputDelay !== undefined
+            ? { menuInputDelayMs: command.menuInputDelay }
+            : {}),
+        };
+        return total;
       case "home":
         return total + timing.homeMs * 2 + timing.inputDelayMs;
-      case "move":
-        return (
-          total +
-          (Math.abs(command.dx) + Math.abs(command.dy)) *
-            (timing.buttonPressMs + timing.inputDelayMs)
-        );
+      case "move": {
+        const stepMs = timing.buttonPressMs + timing.inputDelayMs;
+        if (command.mode === "diagonal") {
+          return total + Math.max(Math.abs(command.dx), Math.abs(command.dy)) * stepMs;
+        }
+        if (command.mode === "hold") {
+          const xSteps = Math.abs(command.dx);
+          const ySteps = Math.abs(command.dy);
+          const xMs =
+            xSteps >= HOLD_MOVE_MIN_STEPS
+              ? HOLD_MOVE_OVERHEAD_MS + xSteps * HOLD_MOVE_MS_PER_STEP
+              : xSteps * stepMs;
+          const yMs =
+            ySteps >= HOLD_MOVE_MIN_STEPS
+              ? HOLD_MOVE_OVERHEAD_MS + ySteps * HOLD_MOVE_MS_PER_STEP
+              : ySteps * stepMs;
+          return total + xMs + yMs;
+        }
+        return total + (Math.abs(command.dx) + Math.abs(command.dy)) * stepMs;
+      }
       case "stick":
         return total + command.ms + timing.inputDelayMs;
-      case "line":
-        {
-          const metrics = getLineCommandMetrics(command.dx, command.dy, command.stride ?? 1);
-
-          return total + metrics.actionCount * (timing.buttonPressMs + timing.inputDelayMs);
-        }
+      case "line": {
+        const metrics = getLineCommandMetrics(command.dx, command.dy, command.stride ?? 1);
+        return total + metrics.actionCount * (timing.buttonPressMs + timing.inputDelayMs);
+      }
+      case "poly": {
+        const metrics = getPolyCommandMetrics(command.segments);
+        return total + metrics.actionCount * (timing.buttonPressMs + timing.inputDelayMs);
+      }
       case "draw":
       case "press":
         return total + timing.buttonPressMs + timing.inputDelayMs;
       case "color":
-        return total + estimateColorSelectDurationMs(command.index, timing);
-      case "paletteConfig":
-        {
-          const hex = command.colorHex.replace(/^#/u, "");
-          const red = Number.parseInt(hex.slice(0, 2), 16);
-          const green = Number.parseInt(hex.slice(2, 4), 16);
-          const blue = Number.parseInt(hex.slice(4, 6), 16);
+        return total + estimateColorSelectDurationMs(command.index, timing, { fastPalette });
+      case "paletteConfig": {
+        const hex = command.colorHex.replace(/^#/u, "");
+        const red = Number.parseInt(hex.slice(0, 2), 16);
+        const green = Number.parseInt(hex.slice(2, 4), 16);
+        const blue = Number.parseInt(hex.slice(4, 6), 16);
 
-          return total + estimatePaletteConfigDurationMs(command.slot, red, green, blue, timing);
-        }
-      case "basicPaletteConfig":
-        {
-          const estimatedDuration = estimateBasicPaletteConfigDurationMs(
-            command.slot,
-            command.row,
-            command.col,
-            timing,
-            { basicPaletteState },
-          );
-          updateBasicPaletteTimingState(
-            basicPaletteState,
-            command.slot,
-            command.row,
-            command.col,
-          );
-          return total + estimatedDuration;
-        }
+        return (
+          total +
+          estimatePaletteConfigDurationMs(command.slot, red, green, blue, timing, { fastPalette })
+        );
+      }
+      case "basicPaletteConfig": {
+        const estimatedDuration = estimateBasicPaletteConfigDurationMs(
+          command.slot,
+          command.row,
+          command.col,
+          timing,
+          { basicPaletteState, fastPalette },
+        );
+        updateBasicPaletteTimingState(
+          basicPaletteState,
+          command.slot,
+          command.row,
+          command.col,
+        );
+        return total + estimatedDuration;
+      }
       case "basicPaletteReset":
         resetBasicPaletteTimingState(basicPaletteState);
         return total + timing.inputDelayMs;
