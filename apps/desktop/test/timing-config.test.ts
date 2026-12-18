@@ -260,7 +260,8 @@ test("estimated runtime keeps official basic palette state between BC commands",
     basicPaletteConfigCommand(0, 0, 11),
   ];
 
-  assert.equal(estimateRuntimeMs(commands, profile), 19_780);
+  // BC RESET only resets the firmware's in-memory slot tracking. It sends no input.
+  assert.equal(estimateRuntimeMs(commands, profile), 19_680);
 });
 
 test("/api/generate rejects unsupported round large-brush requests", async (t) => {

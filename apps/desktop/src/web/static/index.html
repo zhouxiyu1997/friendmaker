@@ -388,6 +388,8 @@
               </label>
             </div>
 
+            <p class="hint" id="contour-fill-hint"></p>
+
             <label class="checkbox-card" for="brush-picker-memory-checkbox">
               <input id="brush-picker-memory-checkbox" type="checkbox" checked />
               <span class="checkbox-copy">
@@ -439,13 +441,13 @@
               <button id="stop-execution-button" class="ghost" type="button" disabled>中断并保存恢复点</button>
             </div>
 
-            <p class="hint">暂停和中断会在当前命令完成后生效。</p>
+            <p class="hint">中断后请先确认设备已停笔。若刚使用油漆桶，请检查工具和画布。</p>
             <p class="hint" id="studio-execution-status">当前未开始绘制。</p>
             <section id="execution-emergency-panel" class="execution-emergency hidden" aria-label="应急操作">
               <p class="hint">
                 仅在中断长时间无响应时使用。
               </p>
-              <button id="reset-execution-button" class="ghost danger" type="button" disabled>强制清除卡住状态</button>
+              <button id="reset-execution-button" class="ghost danger" type="button" disabled>重试停笔并重置</button>
             </section>
 
             <section class="recovery-panel" aria-label="恢复任务">

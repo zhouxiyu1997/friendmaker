@@ -189,6 +189,7 @@ const state = {
     removeBackground: false,
     usedColorIndexes: [],
     generatedPalette: [],
+    fillCount: 0,
     resumePlan: null,
     recoverySessions: [],
     officialPalette: {
@@ -366,6 +367,7 @@ const els = {
   offsetYRange: document.getElementById("offset-y-range"),
   offsetYInput: document.getElementById("offset-y-input"),
   contourFillSelect: document.getElementById("contour-fill-select"),
+  contourFillHint: document.getElementById("contour-fill-hint"),
   brushPickerMemoryCheckbox: document.getElementById("brush-picker-memory-checkbox"),
   recenterStrategyCheckbox: document.getElementById("recenter-strategy-checkbox"),
   studioPortSelect: document.getElementById("studio-port-select"),
@@ -1317,14 +1319,14 @@ els.stopExecutionButton.addEventListener("click", async () => {
 
 els.resetExecutionButton.addEventListener("click", async () => {
   const shouldReset = confirmUi(
-    "这会强制清除当前卡住的绘制状态，不会继续等待当前命令自然结束。只有在“正在中断绘制”长时间不消失时才建议使用。确定继续吗？",
+    "将请求设备清空队列并重置绘制状态。若设备断开，请先检查是否已停笔。继续吗？",
   );
 
   if (!shouldReset) {
     return;
   }
 
-  await sendStudioExecutionControl("reset", "强制清除卡住状态");
+  await sendStudioExecutionControl("reset", "重试停笔并重置");
 });
 
 els.recoverySessionList.addEventListener("click", async (event) => {
@@ -1710,6 +1712,7 @@ function applyGeneratedStudioPayload(payload) {
       ? ` · ${formatRecenterStats(payload.stats.pathStats)}`
       : "";
   const fillCount = Number(payload.stats?.fillCount ?? payload.stats?.plannerStats?.fillCount ?? 0);
+  state.studio.fillCount = fillCount;
   const backgroundPreFilled = Boolean(
     payload.stats?.backgroundPreFilled ?? payload.stats?.plannerStats?.backgroundPreFilled,
   );
@@ -1718,9 +1721,7 @@ function applyGeneratedStudioPayload(payload) {
       ? backgroundPreFilled
         ? ` · 油漆桶 ${fillCount} 次（含背景预填充）`
         : ` · 油漆桶 ${fillCount} 次`
-      : backgroundPreFilled
-        ? " · 已启用背景预填充"
-        : "";
+      : state.studio.profile.contourFill !== "off" ? " · 油漆桶 0 次" : "";
   els.statCommands.textContent = payload.stats.pathStats
     ? `${payload.stats.commandCount} · L ${payload.stats.pathStats.lineRunCount}${fillStatsLabel}${recenterStatsLabel}`
     : `${payload.stats.commandCount}${fillStatsLabel}`;
@@ -1901,6 +1902,12 @@ async function executeStudioCommands({ logPrefix }) {
   if (!isControllerReadyForStudio()) {
     appendLog(els.studioLogOutput, "开始绘制前，请先到“手柄测试”页把手柄连接状态跑到“已就绪”。");
     switchPage("controller");
+    return false;
+  }
+
+  if (state.studio.fillCount > 0 && !confirmUi(
+    "本次会使用油漆桶。请确认是空白白色画布，画笔已选中且光标居中。旧内容或轮廓缺口会导致填色错误。不确定时请取消，关闭油漆桶后重新生成。现在开始绘制吗？",
+  )) {
     return false;
   }
 
@@ -3196,13 +3203,13 @@ async function sendStudioExecutionControl(action, label) {
     if (action === "pause") {
       appendLog(
         els.studioLogOutput,
-        "暂停会在当前命令完成后生效；如果此时 Switch 还会继续动一下，这是正常现象。",
+        "已请求暂停，请等设备停笔后再操作。",
       );
     }
     if (action === "stop") {
       appendLog(
         els.studioLogOutput,
-        "中断会在当前命令完成后生效；随后会保存恢复点，供你重新进入绘画页后继续。",
+        "已请求停笔。继续前请检查画布和当前工具，保存并重新进入绘画页。",
       );
     }
     applyStudioExecutionSnapshot(payload.execution);
@@ -3328,7 +3335,7 @@ async function resumeRecoverySession(sessionId) {
   }
 
   const shouldResume = confirmUi(
-    "请确认：你已经先在 Switch 里保存当前画作，并且已经手动重新进入绘画页；恢复时会自动重新切到这次任务保存的笔刷。从这里开始不要再手动改笔刷，也不要再移动页面。现在开始从恢复点继续吗？",
+    "请先确认设备已停笔，检查填色和轮廓，保存画作并重新进入绘画页。确认光标居中、工具是画笔、笔刷菜单和色盘均已复位后再继续。现在从恢复点继续吗？",
   );
 
   if (!shouldResume) {
@@ -3837,16 +3844,16 @@ function renderStudioExecutionStatus() {
       els.studioExecutionStatus.textContent = `绘制已暂停：${execution.completedCommands} / ${execution.totalCommands}。如果你刚点了暂停，看到 Switch 还会把最后一条已发出的命令跑完，这是正常现象。`;
       break;
     case "stopping":
-      els.studioExecutionStatus.textContent = `正在中断绘制：${execution.completedCommands} / ${execution.totalCommands}。Switch 还会先跑完当前命令，然后保存恢复点；如果长时间卡在这里，下面会出现应急按钮。`;
+      els.studioExecutionStatus.textContent = `正在中断绘制：${execution.completedCommands} / ${execution.totalCommands}。正在等待停笔确认并保存进度。`;
       break;
     case "completed":
       els.studioExecutionStatus.textContent = `绘制已完成：${execution.completedCommands} / ${execution.totalCommands}`;
       break;
     case "stopped":
-      els.studioExecutionStatus.textContent = `绘制已中断并保存恢复点：${execution.completedCommands} / ${execution.totalCommands}。请先在 Switch 里保存，再手动重新进入绘画页后继续；恢复时会自动重新切到上次保存的笔刷。`;
+      els.studioExecutionStatus.textContent = `绘制已中断并保存恢复点：${execution.completedCommands} / ${execution.totalCommands}。请先在 Switch 里保存，再手动重新进入绘画页后继续。`;
       break;
     case "failed":
-      els.studioExecutionStatus.textContent = `绘制异常中断：${execution.error ?? "请查看执行日志。"} 请先在 Switch 里保存，再手动重新进入绘画页后，从下方恢复任务继续；恢复时会自动重新切到上次保存的笔刷。`;
+      els.studioExecutionStatus.textContent = `绘制异常中断：${execution.error ?? "请查看执行日志。"} 请先确认设备已停笔，检查画布和工具后再继续。`;
       break;
     default:
       els.studioExecutionStatus.textContent = "当前未开始绘制。";
@@ -4017,6 +4024,15 @@ function syncStudioUi() {
   if (els.contourFillSelect) {
     els.contourFillSelect.value = normalizeContourFillMode(state.studio.contourFill);
   }
+  if (els.contourFillHint) {
+    const { contourFill, brushSize, brushShape } = state.studio;
+    els.contourFillHint.hidden = contourFill === "off";
+    els.contourFillHint.textContent = brushSize !== 1 || brushShape !== "square"
+      ? "当前笔刷使用纯笔刷绘制。要尝试油漆桶，请选 1 号方笔。"
+      : contourFill === "background"
+        ? "预填充适用于铺满 256 × 256 画布的彩色图，不支持模板。"
+        : "只填充安全且能节省时间的区域。请使用空白白色画布。";
+  }
   if (els.brushPickerMemoryCheckbox) {
     els.brushPickerMemoryCheckbox.checked = state.studio.brushPickerRemembersSelection !== false;
   }
@@ -4161,8 +4177,16 @@ function syncStudioUi() {
     return;
   }
 
+  if (state.studio.fillCount > 0) {
+    els.executionHint.textContent =
+      "当前脚本含油漆桶指令。请从空白白色画布开始，保持默认色盘、画笔工具和居中光标。绘制时请勿操作手柄或屏幕。";
+    renderStudioConnectionStatus();
+    syncDesktopShellUi();
+    return;
+  }
+
   els.executionHint.textContent =
-    state.studio.colorMode === "mono"
+    generatedProfile.colorMode === "mono"
       ? `当前会把按 ${generatedProfile.imageScalePercent}% 缩放、${describeImagePosition(generatedProfile.imageOffsetXPercent, generatedProfile.imageOffsetYPercent, false)}后的 256x256 黑白脚本通过串口发送到 ${state.selectedPortPath}，模板为“${generatedProfile.templateLabel}”。开始后 ESP32 会先按 X、X 打开笔刷页，从默认的 7 像素圆点笔刷自动切到 ${generatedProfile.brushSize} 像素${generatedProfile.brushShape === "round" ? "圆形像素笔刷" : "方块像素笔刷"}，并连按三次 A 完成选中和返回画布；随后会额外等待约 3 秒，再从画布中心继续翻译成方向键移动与 A 绘制。`
       : generatedProfile.colorMode === "official"
         ? `当前会把按 ${generatedProfile.imageScalePercent}% 缩放、${describeImagePosition(generatedProfile.imageOffsetXPercent, generatedProfile.imageOffsetYPercent, false)}后的 256x256 官方色脚本通过串口发送到 ${state.selectedPortPath}，模板为“${generatedProfile.templateLabel}”。请先保持右侧 9 个槽位默认颜色不变；开始后 ESP32 会先按 X、X 打开笔刷页，从默认的 7 像素圆点笔刷自动切到 ${generatedProfile.brushSize} 像素${generatedProfile.brushShape === "round" ? "圆形像素笔刷" : "方块像素笔刷"}，并连按三次 A 完成选中和返回画布；随后会额外等待约 3 秒，再按这组默认槽位状态去配置内置 7x12 色盘并继续绘制。`
