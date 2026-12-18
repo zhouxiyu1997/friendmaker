@@ -254,7 +254,7 @@ export class RecoverySessionStore {
       }
     });
     this.writeQueues.set(jobId, tracked);
-    return next;
+    return tracked;
   }
 
   private shouldRemoveExpiredSession(record: RecoverySessionRecord, now: number): boolean {

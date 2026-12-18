@@ -54,7 +54,6 @@ import {
   RecoverySessionStore,
 } from "../src/web/recoverySessions.js";
 import {
-  createSupervisedRecoveryPrefixBuilder,
   ManagedSerialSessionSender,
   startWebServer,
 } from "../src/web/server.js";
@@ -243,6 +242,10 @@ test("port hardware identity matching rebinds across OS path re-enumeration", ()
 
   const matched = findMatchingPort(reenumeratedPorts, original);
   assert.equal(matched?.path, "COM7");
+  const replacement = { ...original, serialNumber: "OTHER" };
+  assert.equal(findMatchingPort([replacement], original), null);
+  assert.equal(findMatchingPort([original, ...reenumeratedPorts], original), null);
+  assert.equal(findMatchingPort([{ path: "COM4", label: "unknown" }], original), null);
 });
 
 test("Protocol v2 negotiates 921600 baud, pipelines with W=16, and supports OOB pause/resume/abort without port close", async () => {
@@ -315,7 +318,13 @@ test("Protocol v2 negotiates 921600 baud, pipelines with W=16, and supports OOB 
   assert.equal(session.isConnected, true, "OOB abort must keep serial session open");
   assert.equal(firmware.stats.resets, 0, "OOB abort must not reboot ESP32");
 
+  const executed = firmware.device.getSnapshot().totalCommandsExecuted;
+  assert.equal(firmware.queueDepth, 0);
+  await session.send(["P"], { ackTimeoutMs: 500, retries: 0 });
+  assert.equal(firmware.device.getSnapshot().totalCommandsExecuted, executed + 1);
   await session.close();
+  assert.equal(firmware.currentBaud, 115200);
+  assert.equal(firmware.currentMode, "v1");
   assert.equal(firmware.stats.resets, 0, "Closing with hupcl:false must not reset ESP32");
 });
 
@@ -354,9 +363,80 @@ test("Protocol v2 falls back down baud ladder (921600 -> 460800) and supports le
   await legacySession.open();
   assert.equal(legacySession.protocolVersion, 1);
   assert.equal(legacyFw.stats.resets, 0);
-  await legacySession.send(["P", "M 2 0", "P"], { ackTimeoutMs: 5_000, retries: 1 });
-  assert.equal(legacyFw.device.getSnapshot().drawCount, 2);
+  const options = { ackTimeoutMs: 500, retries: 0 };
+  await assert.rejects(legacySession.send(["P", "C 3", "FILL"], options), /FILL/u);
+  await assert.rejects(legacySession.send(["P", "POLY DR3"], options), /POLY/u);
+  assert.equal(legacyFw.device.getSnapshot().drawCount, 0);
+  const progress: string[] = [];
+  await legacySession.send(["P", "POLY R2 D3", "P"], {
+    ...options,
+    onProgress: ({ command }) => { progress.push(command); },
+  });
+  assert.deepEqual(progress, ["P", "POLY R2 D3", "P"]);
+  assert.equal(legacyFw.device.getSnapshot().drawCount, 9);
   await legacySession.close();
+});
+
+test("v2 times only the running command, excluding time spent queued or paused", async (t) => {
+  const fw = new VirtualEsp32Firmware({}, { commandExecDelayMs: 45 });
+  const hub = new VirtualUsbHub(fw, "COM4");
+  const session = new SerialCommandSession("COM4", 115200, {
+    portFactory: hub.createPortFactory(), controlLineSettleMs: 1, resetDetectWindowMs: 5, baudSwitchSettleMs: 5,
+  });
+  t.after(() => session.close());
+  await session.send(Array(8).fill("I"), {
+    ackTimeoutMs: 160,
+    retries: 0,
+    onProgress: async ({ index }) => {
+      if (index !== 1) return;
+      await session.sendControlOp(V2CtrlOp.PAUSE);
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      await session.sendControlOp(V2CtrlOp.RESUME);
+    },
+  });
+  assert.equal(fw.stats.maxQueueDepthObserved, 8);
+  assert.equal(session.lastExecutedSeq, 8);
+});
+
+test("A stalled EXEC and a rejected checkpoint both stop the accepted tail before returning", async (t) => {
+  const faults = { commandExecDelayMs: 500 };
+  const fw = new VirtualEsp32Firmware({}, faults);
+  const hub = new VirtualUsbHub(fw, "COM4");
+  const session = new SerialCommandSession("COM4", 115200, {
+    portFactory: hub.createPortFactory(), controlLineSettleMs: 1, resetDetectWindowMs: 5, baudSwitchSettleMs: 5,
+  });
+  t.after(() => session.close());
+  await assert.rejects(session.send(["I", "P"], { ackTimeoutMs: 60, retries: 0 }), /waiting for EXEC/u);
+  assert.equal(fw.queueDepth, 0);
+  faults.commandExecDelayMs = 30;
+  await assert.rejects(session.send(["P", "P", "P"], {
+    ackTimeoutMs: 300,
+    retries: 0,
+    onProgress: async () => { throw new Error("checkpoint write failed"); },
+  }), /checkpoint write failed/u);
+  assert.equal(fw.queueDepth, 0);
+  assert.equal(fw.device.getSnapshot().drawCount, 1);
+});
+
+test("A new desktop instance can negotiate with an idle board left in v2", async () => {
+  const fw = new VirtualEsp32Firmware();
+  const hub = new VirtualUsbHub(fw, "COM4");
+  const createSession = () => new SerialCommandSession("COM4", 115200, {
+    portFactory: hub.createPortFactory(), controlLineSettleMs: 1, resetDetectWindowMs: 5, baudSwitchSettleMs: 5,
+    helloTimeoutMs: 100,
+  });
+  const first = createSession();
+  await first.send(["P"], { ackTimeoutMs: 1000, retries: 1 });
+  await first.close({ preserveDeviceSession: true });
+  assert.equal(fw.currentBaud, 921600);
+  const next = createSession();
+  try {
+    await next.send(["P"], { ackTimeoutMs: 1000, retries: 1 });
+    assert.equal(fw.device.getSnapshot().drawCount, 2);
+    assert.equal(fw.stats.resets, 0);
+  } finally {
+    await next.close();
+  }
 });
 
 test("SerialCommandSession.close aborts a stalled open immediately instead of blocking 26s", async () => {
@@ -707,7 +787,7 @@ test("Protocol v2 sliding window recovers from out-of-order ACK(ERR sequence exp
   assert.equal(firmware.device.getSnapshot().drawCount, 6);
 });
 
-test("ManagedSerialSessionSender wires TransportSupervisor for session reuse, COM re-enumeration hot-resume, and command-level recovery prefix", async () => {
+test("ManagedSerialSessionSender wires TransportSupervisor for session reuse and COM re-enumeration hot-resume", async () => {
   const firmware = new VirtualEsp32Firmware(
     {},
     {
@@ -764,45 +844,6 @@ test("ManagedSerialSessionSender wires TransportSupervisor for session reuse, CO
   assert.equal(sessionManager.snapshot().connected, true);
   assert.equal(sessionManager.snapshot().portPath, "COM7");
   await sessionManager.disconnect({ force: true });
-
-  // Verify createSupervisedRecoveryPrefixBuilder maps both fresh and resumed batches accurately
-  const freshCommands = ["I 40 40 300 40 40", "BTN X", "P", "M 1 0", "P", "M 1 0", "P"];
-  const prefixBuilder = createSupervisedRecoveryPrefixBuilder({
-    batchCommands: freshCommands,
-    originalCommands: freshCommands,
-    resumePlan: {
-      inputConfigCommand: "I 40 40 300 40 40",
-      initialCursor: { x: 0, y: 0 },
-      segments: [
-        {
-          segmentIndex: 0,
-          label: "Color #1",
-          colorHex: "#000000",
-          slotIndex: 0,
-          resumePrefixCommands: ["C 0"],
-          firstCanvasPosition: { x: 0, y: 0 },
-          bodyStartCommandIndex: 2,
-          commandEndExclusive: freshCommands.length,
-        },
-      ],
-      checkpoints: [
-        {
-          commandIndex: 4,
-          cursorX: 1,
-          cursorY: 0,
-          colorIndex: 0,
-          activeSlot: 0,
-          brushSize: 1,
-          brushShape: "square",
-        },
-      ],
-    },
-  });
-  const recovered = prefixBuilder(5);
-  assert.equal(recovered.resumeCommandIndex, 4);
-  assert.ok(recovered.prefixCommands.includes("I 40 40 300 40 40"));
-  assert.ok(recovered.prefixCommands.includes("C 0"));
-  assert.ok(recovered.prefixCommands.includes("M 1 0"));
 });
 
 test("SimulatedDevice honors brushPickerRemembersSelection (true & false), handles UP/DOWN/LEFT/RIGHT in any order, tracks official slotColors on BC, and applies fastPalette timing", () => {

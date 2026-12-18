@@ -53,71 +53,22 @@ export function findMatchingPort(
   ports: SerialPortInfo[],
   target: SerialPortHardwareIdentity,
 ): SerialPortInfo | null {
-  if (ports.length === 0) {
-    return null;
-  }
+  const serial = normalizeIdToken(target.serialNumber);
+  const location = normalizeIdToken(target.locationId);
+  const pnp = normalizeIdToken(target.pnpId);
+  const vid = normalizeIdToken(target.vendorId);
+  const pid = normalizeIdToken(target.productId);
 
-  const targetSerial = normalizeIdToken(target.serialNumber);
-  const targetVid = normalizeIdToken(target.vendorId);
-  const targetPid = normalizeIdToken(target.productId);
-  const targetLoc = normalizeIdToken(target.locationId);
-  const targetPnp = normalizeIdToken(target.pnpId);
-  const targetPath = preferSerialPath(target.path);
-
-  if (targetSerial) {
-    const serialMatch = ports.find((port) => {
-      if (normalizeIdToken(port.serialNumber) !== targetSerial) {
-        return false;
-      }
-      if (targetVid && port.vendorId && normalizeIdToken(port.vendorId) !== targetVid) {
-        return false;
-      }
-      if (targetPid && port.productId && normalizeIdToken(port.productId) !== targetPid) {
-        return false;
-      }
-      return true;
-    });
-    if (serialMatch) {
-      return serialMatch;
-    }
-  }
-
-  if (targetLoc) {
-    const locMatch = ports.find(
-      (port) =>
-        normalizeIdToken(port.locationId) === targetLoc &&
-        (!targetVid || !port.vendorId || normalizeIdToken(port.vendorId) === targetVid) &&
-        (!targetPid || !port.productId || normalizeIdToken(port.productId) === targetPid),
-    );
-    if (locMatch) {
-      return locMatch;
-    }
-  }
-
-  if (targetPnp) {
-    const pnpMatch = ports.find((port) => normalizeIdToken(port.pnpId) === targetPnp);
-    if (pnpMatch) {
-      return pnpMatch;
-    }
-  }
-
-  const exactPathMatch = ports.find((port) => preferSerialPath(port.path) === targetPath);
-  if (exactPathMatch) {
-    return exactPathMatch;
-  }
-
-  if (targetVid && targetPid) {
-    const vidPidMatches = ports.filter(
-      (port) =>
-        normalizeIdToken(port.vendorId) === targetVid &&
-        normalizeIdToken(port.productId) === targetPid,
-    );
-    if (vidPidMatches.length === 1) {
-      return vidPidMatches[0] ?? null;
-    }
-  }
-
-  return null;
+  // Never downgrade a known identity to a reused path or a shared USB model.
+  const matches = ports.filter((port) => {
+    if (vid && port.vendorId && normalizeIdToken(port.vendorId) !== vid) return false;
+    if (pid && port.productId && normalizeIdToken(port.productId) !== pid) return false;
+    if (serial) return normalizeIdToken(port.serialNumber) === serial;
+    if (pnp) return normalizeIdToken(port.pnpId) === pnp;
+    if (location) return normalizeIdToken(port.locationId) === location;
+    return preferSerialPath(port.path) === preferSerialPath(target.path);
+  });
+  return matches.length === 1 ? matches[0]! : null;
 }
 
 export function preferSerialPath(path: string): string {

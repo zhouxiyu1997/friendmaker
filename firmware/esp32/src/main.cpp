@@ -310,8 +310,8 @@ void abortExecutionAndResetQueue(bool notifyV2Aborted) {
   lastEnqueuedSeq = lastExecSeq;
   xSemaphoreGive(sessionMutex);
 
-  controller.clearAbort();
-  controller.end();
+  // A slow HID operation may still be unwinding. Keep abort latched until it observes it.
+  if (!execBusy) controller.end();
 }
 
 void enterV2Mode(uint32_t baud, bool quiet) {
@@ -507,6 +507,10 @@ void handleV2Frame(const proto_v2::Frame &frame) {
               acked,
               execd,
               "sequence expected 1 for new session");
+          return;
+        }
+        if (execBusy && controller.isAbortRequested()) {
+          xSemaphoreGive(sessionMutex);
           return;
         }
         hasSession = true;
@@ -843,10 +847,10 @@ void cmdExecTask(void *) {
         ok = executeParsedCommand(item.cmd, controller, nullptr, errStr);
       }
 
-      execBusy = false;
-
       const bool wasAborted = controller.isAbortRequested();
+      execBusy = false;
       if (wasAborted) {
+        controller.end();
         xSemaphoreTake(sessionMutex, portMAX_DELAY);
         const uint32_t acked = lastEnqueuedSeq;
         const uint32_t execd = lastExecSeq;
@@ -882,7 +886,7 @@ void cmdExecTask(void *) {
         const uint32_t execd = lastExecSeq;
         lastEnqueuedSeq = execd;
         xSemaphoreGive(sessionMutex);
-        flushCommandQueue(true);
+        // Report the failed command before ABORTED events for its queued dependents.
         sendV2AckOrExec(
             proto_v2::FrameType::Exec,
             item.sessionId,
@@ -891,6 +895,7 @@ void cmdExecTask(void *) {
             execd,
             execd,
             errStr != nullptr ? errStr : "execution failed");
+        flushCommandQueue(true);
       }
       continue;
     }

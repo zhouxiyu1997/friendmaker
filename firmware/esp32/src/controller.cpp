@@ -133,19 +133,22 @@ bool SwitchController::waitAbortableMs(uint16_t durationMs) {
   if (durationMs == 0) {
     return !abortRequested_;
   }
-  const uint32_t startMs = millis();
-  while (static_cast<uint32_t>(millis() - startMs) < durationMs) {
+  uint32_t startMs = millis();
+  while (true) {
     if (abortRequested_) {
       return false;
     }
     if (paused_) {
+      const uint32_t pauseStartMs = millis();
       if (!waitUntilReady()) {
         return false;
       }
-      // Do not burn remaining wait time while paused; resume cleanly.
-      break;
+      startMs += millis() - pauseStartMs;
+      continue;
     }
-    const uint32_t rem = durationMs - static_cast<uint32_t>(millis() - startMs);
+    const uint32_t elapsed = millis() - startMs;
+    if (elapsed >= durationMs) break;
+    const uint32_t rem = durationMs - elapsed;
     vTaskDelay(pdMS_TO_TICKS(rem > 5 ? 5 : rem));
   }
   return !abortRequested_;

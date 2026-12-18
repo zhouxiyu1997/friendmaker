@@ -9,7 +9,6 @@ import { VirtualEsp32Firmware, VirtualUsbHub } from "../src/simulator/virtualTra
 
 function buildDeterministicTestDrawing(): {
   commands: string[];
-  cursorAfterCommand: Array<{ x: number; y: number }>;
 } {
   const commands: string[] = [
     "T 24 21 40 45",
@@ -31,24 +30,7 @@ function buildDeterministicTestDrawing(): {
     commands.push("P");
   }
 
-  // Run through a golden reference device to record exact post-command cursor positions for atomic rehome!
-  const ref = new SimulatedDevice({
-    canvasWidth: 64,
-    canvasHeight: 64,
-    enableCanvasBounds: true,
-    initialCursor: { x: 0, y: 0 },
-    initialBrushSize: 1,
-    initialBrushShape: "square",
-  });
-  const cursorAfterCommand: Array<{ x: number; y: number }> = [];
-  for (const cmd of commands) {
-    const res = ref.executeRawCommand(cmd);
-    assert.equal(res.ok, true, `Golden command failed: ${cmd} -> ${res.error}`);
-    const snap = ref.getSnapshot();
-    cursorAfterCommand.push({ x: snap.x, y: snap.y });
-  }
-
-  return { commands, cursorAfterCommand };
+  return { commands };
 }
 
 test("SimulatedAckSender supports full command parity (PC, BC, BC RESET, POLY, M D, T, HOLD, TAP, BT PROFILE) with physics timing", async () => {
@@ -252,85 +234,72 @@ test("TransportSupervisor hot-resumes across mid-draw USB unplug + port path re-
   await supervisor.close();
 });
 
-test("TransportSupervisor recovers from ESP32 brownout reboot + Switch BT drop via BT RESET LAST-PEER and atomic cursor rehome with 0 pixel diff", async () => {
-  const { commands, cursorAfterCommand } = buildDeterministicTestDrawing();
-
-  const goldenDevice = new SimulatedDevice({
-    canvasWidth: 64,
-    canvasHeight: 64,
-    enableCanvasBounds: true,
-    initialCursor: { x: 0, y: 0 },
-    initialBrushSize: 1,
-    initialBrushShape: "square",
+test("Hot reconnect drains a long accepted queue exactly once before dispatching the rest", async (t) => {
+  const fw = new VirtualEsp32Firmware({ initialCursor: { x: 1, y: 1 } }, {
+    commandExecDelayMs: 35,
+    disconnectAtExecCounts: [2],
+    reenumeratePathOnDisconnect: "COM7",
   });
-  for (const cmd of commands) {
-    goldenDevice.executeRawCommand(cmd);
-  }
-  const goldenFb = goldenDevice.getFramebuffer();
-
-  const fw = new VirtualEsp32Firmware(
-    {
-      canvasWidth: 64,
-      canvasHeight: 64,
-      enableCanvasBounds: true,
-      initialCursor: { x: 0, y: 0 },
-      initialBrushSize: 1,
-      initialBrushShape: "square",
-    },
-    {
-      seed: 42,
-      commandExecDelayMs: 2,
-      rebootAtExecCounts: [18],
-      btDropAtExecCounts: [45],
-    },
-  );
   const hub = new VirtualUsbHub(fw, "COM4");
-
   const supervisor = new TransportSupervisor({
     listPorts: hub.listPorts,
-    reconnectGraceMs: 10_000,
-    reconnectBackoffBaseMs: 20,
-    btReconnectTimeoutMs: 5_000,
-    btPollIntervalMs: 20,
+    reconnectBackoffBaseMs: 10,
+    reconnectGraceMs: 2000,
+    drainWaitTimeoutMs: 100,
     sessionOptions: {
-      portFactory: hub.createPortFactory(),
-      controlLineSettleMs: 5,
-      resetDetectWindowMs: 15,
-      postBootSettleMs: 15,
-      baudSwitchSettleMs: 15,
-      hotPingTimeoutMs: 120,
+      portFactory: hub.createPortFactory(), controlLineSettleMs: 1, resetDetectWindowMs: 5, baudSwitchSettleMs: 5,
     },
   });
-
-  let recoveryPrefixCalls = 0;
+  t.after(() => supervisor.close());
+  const commands = [...Array(18).fill("M 1 0"), "POLY R1 D1", "P"];
+  const progress: number[] = [];
   await supervisor.send(commands, {
-    path: "COM4",
-    baudRate: 115200,
-    ackTimeoutMs: 5_000,
-    retries: 2,
-    buildRecoveryPrefix: (completedCount) => {
-      recoveryPrefixCalls += 1;
-      // Atomic cursor-rehome to (0,0) then jump directly to the exact checkpointed cursor position!
-      const pos = completedCount > 0 ? cursorAfterCommand[completedCount - 1]! : { x: 0, y: 0 };
-      const prefixCommands = ["T 24 21 40 45", "H"];
-      if (completedCount >= 35) {
-        prefixCommands.push("C 1");
-      } else {
-        prefixCommands.push("C 0");
-      }
-      if (pos.x !== 0 || pos.y !== 0) {
-        prefixCommands.push(`M ${pos.x} ${pos.y}`);
-      }
-      return { prefixCommands, resumeCommandIndex: completedCount };
-    },
+    path: "COM4", baudRate: 115200, ackTimeoutMs: 500, retries: 1,
+    onProgress: ({ index }) => { progress.push(index); },
   });
-  await supervisor.close();
+  assert.deepEqual(progress, commands.map((_, i) => i + 1));
+  assert.equal(fw.device.getSnapshot().x, 20);
+  assert.equal(fw.device.getSnapshot().totalCommandsExecuted, commands.length);
+  assert.equal(fw.queueDepth, 0);
+  assert.equal(supervisor.snapshot().totalReconnects, 1);
+});
 
-  assert.ok(fw.stats.injectedReboots >= 1);
-  assert.ok(fw.stats.injectedBtDrops >= 1);
-  assert.ok(recoveryPrefixCalls >= 2, `Expected recovery prefix for both reboot & BT drop, got ${recoveryPrefixCalls}`);
-  const diff = fw.device.compareFramebuffer(goldenFb);
-  assert.equal(diff.mismatchedPixels, 0, "Atomic cursor-rehome recovery must achieve 0 pixel diff");
+test("A reboot or BT failure requires manual canvas re-entry before any replay", async () => {
+  for (const faults of [{ rebootAtExecCounts: [2] }, { btDropAtExecCounts: [3] }]) {
+    const fw = new VirtualEsp32Firmware({}, { commandExecDelayMs: 5, ...faults });
+    const hub = new VirtualUsbHub(fw, "COM4");
+    const supervisor = new TransportSupervisor({
+      listPorts: hub.listPorts,
+      reconnectGraceMs: 3000,
+      reconnectBackoffBaseMs: 20,
+      sessionOptions: {
+        portFactory: hub.createPortFactory(),
+        controlLineSettleMs: 1,
+        resetDetectWindowMs: 5,
+        baudSwitchSettleMs: 5,
+        hotPingTimeoutMs: 80,
+      },
+    });
+    const progress: number[] = [];
+    try {
+      await assert.rejects(
+        supervisor.send(["P", "M 1 0", "FILL", "P"], {
+          path: "COM4",
+          baudRate: 115200,
+          ackTimeoutMs: 1000,
+          retries: 1,
+          onProgress: ({ index }) => { progress.push(index); },
+        }),
+        /重新进入绘图页/u,
+      );
+      assert.equal(supervisor.state, "FAILED");
+      assert.ok(fw.stats.injectedReboots + fw.stats.injectedBtDrops === 1);
+      assert.ok(progress.length <= 2);
+      assert.equal(fw.queueDepth, 0);
+    } finally {
+      await supervisor.close();
+    }
+  }
 });
 
 test("Legacy v1 serial link survives 50% interleaved ANSI ESP-IDF logs glued to ACKs", async () => {

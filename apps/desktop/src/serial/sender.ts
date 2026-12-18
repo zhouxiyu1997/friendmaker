@@ -30,7 +30,7 @@ import {
   type V2Frame,
   type V2PongPayload,
 } from "../protocol/framingV2.js";
-import { getLineCommandMetrics } from "../protocol/lineMetrics.js";
+import { getLineCommandMetrics, parsePolyCommand, POLY_DIRECTION_DELTAS } from "../protocol/lineMetrics.js";
 import {
   createBasicPaletteTimingState,
   estimateBasicPaletteConfigDurationMs,
@@ -175,6 +175,7 @@ export interface SerialSessionOptions {
   allowResetPulse?: boolean;
   resumeSessionId?: string;
   resumeV2Baud?: number;
+  resumeCapabilities?: HelloCapabilities;
   initialSequence?: number;
   heartbeatIntervalMs?: number;
   livenessTimeoutMs?: number;
@@ -1171,7 +1172,7 @@ interface V2InFlightEntry {
   seq: number;
   sentAt: number;
   lastSentAt: number;
-  ackedAt: number | null;
+  execStartedAt: number | null;
   acked: boolean;
   executed: boolean;
   attempts: number;
@@ -1246,7 +1247,8 @@ export class SerialCommandSession {
   private lastValidRxAt = 0;
   private rttSamples: number[] = [];
   private latestRttMs: number | null = null;
-  private v2Paused = false;
+  private pausedAt: number | null = null;
+  private abortPending: Promise<V2AckPayload | null> | null = null;
   private v2Aborted = false;
   private activeInFlight = new Map<number, V2InFlightEntry>();
   private activeV2FrameListener: ((frame: V2Frame) => void) | null = null;
@@ -1326,19 +1328,16 @@ export class SerialCommandSession {
     this.reconnectsTotal = count;
   }
 
-  syncSequenceAfterHotResume(nextSeq: number): void {
-    if (Number.isSafeInteger(nextSeq) && nextSeq > 0) {
-      this.sequence = nextSeq;
-    }
+  pendingTimeouts(): Map<number, number> {
+    return new Map([...this.activeInFlight].map(([seq, entry]) => [seq, entry.commandTimeoutMs]));
   }
 
-  resetLogicalSession(): void {
-    this.sessionId = createSessionId();
-    this.sessionIdNum = sessionIdHexToU32(this.sessionId);
-    this.sequence = 1;
-    this.ackedSeq = 0;
-    this.execSeq = 0;
-    this.activeInFlight.clear();
+  syncAfterHotResume(previous: SerialCommandSession, drained: string[]): void {
+    this.sequence = this.execSeq + 1;
+    this.inputTiming = previous.inputTiming;
+    this.basicPaletteState.slotRows = [...previous.basicPaletteState.slotRows];
+    this.basicPaletteState.slotCols = [...previous.basicPaletteState.slotCols];
+    for (const command of drained) this.updateTimingStateForCommand(command);
   }
 
   getMetrics(): TransportMetricsSnapshot {
@@ -1421,6 +1420,8 @@ export class SerialCommandSession {
     const lineEmitter = new BoundedLineEmitter(MAX_SERIAL_LINE_BYTES);
     this.port = port;
     this.lineEmitter = lineEmitter;
+    this.capabilities = null;
+    this.protocolVersionValue = 1;
     this.streamMode = this.sessionOptions.resumeV2Baud ? "v2" : "v1";
     this.cobsDecoder.reset();
     this.attachPortLifecycleHandlers(port, lineEmitter);
@@ -1466,7 +1467,8 @@ export class SerialCommandSession {
         if (hotPong) {
           this.protocolVersionValue = 2;
           this.negotiatedBaudRateValue = this.sessionOptions.resumeV2Baud;
-          this.windowSizeValue = Math.min(V2_DEFAULT_WINDOW, Math.max(1, hotPong.pong.rxCredits));
+          this.capabilities = this.sessionOptions.resumeCapabilities ?? null;
+          this.windowSizeValue = Math.min(V2_DEFAULT_WINDOW, this.capabilities?.window ?? 1);
           this.applyPongTelemetry(hotPong.frame, hotPong.pong);
           onDeviceLine?.(
             `INFO serial_session=hot_resume proto=2 baud=${this.negotiatedBaudRateValue} exec_seq=${this.execSeq} bt=${this.btState}`,
@@ -1578,24 +1580,52 @@ export class SerialCommandSession {
     const helloTimeoutMs = this.sessionOptions.helloTimeoutMs ?? V2_HELLO_PROBE_TIMEOUT_MS;
     onDeviceLine?.(`INFO serial_session=probe command=HELLO timeout_ms=${helloTimeoutMs}`);
 
-    const capsWait = waitForLinePredicate<HelloCapabilities | "UNSUPPORTED">(
-      lineEmitter,
-      port,
-      helloTimeoutMs,
-      (line) => {
-        const parsed = parseHelloCapabilities(line);
-        if (parsed) {
-          return parsed;
+    const readHello = async () => {
+      const capsWait = waitForLinePredicate<HelloCapabilities | "UNSUPPORTED">(
+        lineEmitter,
+        port,
+        helloTimeoutMs,
+        (line) => {
+          const parsed = parseHelloCapabilities(line);
+          if (parsed) {
+            return parsed;
+          }
+          if (line === "ERR" || line.startsWith("ERR ")) {
+            return "UNSUPPORTED";
+          }
+          return null;
+        },
+        { signal, ...(onDeviceLine ? { onDeviceLine } : {}) },
+      );
+      this.bytesTxTotal += await writeLine(port, "HELLO", { signal });
+      return capsWait;
+    };
+    let caps = await readHello();
+    if (!caps && !this.sessionOptions.resumeV2Baud) {
+      // After a host crash a previously upgraded board can still be listening at high baud.
+      // Only leave an idle v2 session. Never take over a running queue.
+      this.streamMode = "v2";
+      for (const baud of V2_BAUD_LADDER) {
+        await updatePortBaudRate(port, baud);
+        this.cobsDecoder.reset();
+        await writeBytes(port, Buffer.from([0]), { signal, timeoutMs: V2_PING_TIMEOUT_MS });
+        const active = await this.tryV2Ping(port, this.sessionOptions.hotPingTimeoutMs ?? V2_HOT_PING_TIMEOUT_MS, signal);
+        if (!active) continue;
+        if (active.pong.ackedSeq !== active.pong.execSeq || (active.pong.execFlags & V2ExecFlag.BUSY)) {
+          throw new Error("设备仍在执行上一批指令，请确认停笔后再连接。");
         }
-        if (line === "ERR" || line.startsWith("ERR ")) {
-          return "UNSUPPORTED";
-        }
-        return null;
-      },
-      { signal, ...(onDeviceLine ? { onDeviceLine } : {}) },
-    );
-    this.bytesTxTotal += await writeLine(port, "HELLO", { signal });
-    const caps = await capsWait;
+        this.protocolVersionValue = 2;
+        const exit = await this.sendControlOp(V2CtrlOp.EXIT_V2);
+        this.protocolVersionValue = 1;
+        if (exit?.status !== V2AckStatus.OK) throw new Error("无法退出原串口会话，请重新连接设备。");
+        break;
+      }
+      this.streamMode = "v1";
+      lineEmitter.reset();
+      await updatePortBaudRate(port, 115200);
+      await abortableDelay(this.sessionOptions.baudSwitchSettleMs ?? V2_BAUD_SWITCH_SETTLE_MS, signal);
+      caps = await readHello();
+    }
 
     if (!caps || caps === "UNSUPPORTED") {
       onDeviceLine?.("INFO serial_session=v2_unavailable fallback=v1");
@@ -1841,13 +1871,32 @@ export class SerialCommandSession {
     return result.pong;
   }
 
-  async sendControlOp(op: V2CtrlOpValue, timeoutMs = 600): Promise<V2AckPayload | null> {
+  sendControlOp(op: V2CtrlOpValue, timeoutMs = 600): Promise<V2AckPayload | null> {
+    if (op !== V2CtrlOp.ABORT) return this.writeControlOp(op, timeoutMs);
+    // Stop, reset and an in-flight failure may all request the same queue flush.
+    this.v2Aborted = true;
+    this.abortPending ??= this.writeControlOp(op, timeoutMs);
+    return this.abortPending;
+  }
+
+  async abortAndConfirm(): Promise<void> {
+    const ack = await this.sendControlOp(V2CtrlOp.ABORT);
+    if (ack?.status !== V2AckStatus.OK || (ack.execFlags & V2ExecFlag.BUSY) || ack.ackedSeq !== ack.execSeq) {
+      throw new Error("无法确认设备已经停笔，请检查设备和画布后再继续。");
+    }
+  }
+
+  private async writeControlOp(op: V2CtrlOpValue, timeoutMs: number): Promise<V2AckPayload | null> {
     if (op === V2CtrlOp.PAUSE) {
-      this.v2Paused = true;
-    } else if (op === V2CtrlOp.RESUME) {
-      this.v2Paused = false;
-    } else if (op === V2CtrlOp.ABORT) {
-      this.v2Aborted = true;
+      this.pausedAt ??= Date.now();
+    } else if (op === V2CtrlOp.RESUME && this.pausedAt !== null) {
+      const pausedMs = Date.now() - this.pausedAt;
+      for (const entry of this.activeInFlight.values()) {
+        if (entry.execStartedAt !== null) entry.execStartedAt += pausedMs;
+        entry.lastSentAt += pausedMs;
+      }
+      this.lastValidRxAt = Date.now();
+      this.pausedAt = null;
     }
 
     if (!this.port?.isOpen || this.protocolVersionValue !== 2) {
@@ -1890,6 +1939,12 @@ export class SerialCommandSession {
     const ack = await waitPromise;
     if (ack) {
       this.applyAckTelemetry(ack);
+      if (op === V2CtrlOp.ABORT && ack.status === V2AckStatus.OK) {
+        // The board discarded the accepted tail and rolled lastEnqueuedSeq back to lastExecSeq.
+        this.sequence = ack.execSeq + 1;
+        this.ackedSeq = this.execSeq = ack.execSeq;
+        this.activeInFlight.clear();
+      }
       this.emitMetrics();
     }
     if (op === V2CtrlOp.ABORT) {
@@ -1898,13 +1953,9 @@ export class SerialCommandSession {
     return ack;
   }
 
-  async close(): Promise<void> {
+  async close(options: { preserveDeviceSession?: boolean } = {}): Promise<void> {
     this.stopIdleHeartbeat();
     this.openAbortController?.abort();
-    this.interruptAckWait?.();
-    this.interruptAckWait = null;
-
-    this.rejectAllPendingV2Waits(new SerialDisconnectedError("Serial session closed."));
 
     const port = this.port;
     const lineEmitter = this.lineEmitter;
@@ -1921,6 +1972,13 @@ export class SerialCommandSession {
     const openingPromise = this.openingPromise;
     this.closingPromise = (async () => {
       try {
+        if (port.isOpen && !openingPromise && !options.preserveDeviceSession && this.protocolVersionValue === 2) {
+          if (this.isSending) await this.sendControlOp(V2CtrlOp.ABORT);
+          await this.sendControlOp(V2CtrlOp.EXIT_V2);
+        }
+        this.interruptAckWait?.();
+        this.interruptAckWait = null;
+        this.rejectAllPendingV2Waits(new SerialDisconnectedError("Serial session closed."));
         // Close the descriptor immediately so any in-progress open/probe unblocks without waiting 26s.
         if (port.isOpen) {
           await closePort(port).catch(() => undefined);
@@ -2122,7 +2180,7 @@ export class SerialCommandSession {
     this.portErrorHandler = () => {
       queueMicrotask(() => {
         if (this.port === port) {
-          void this.close().catch(() => undefined);
+          void this.close({ preserveDeviceSession: true }).catch(() => undefined);
         }
       });
     };
@@ -2214,8 +2272,34 @@ export class SerialCommandSession {
       throw new SerialDisconnectedError("Serial session is not open.");
     }
 
+    if (this.abortPending) {
+      await this.abortAndConfirm();
+      this.abortPending = null;
+    }
+    // Preflight the whole plan before sending even the first setup/menu command.
+    const legacyLines = new Map<number, string[]>();
+    for (const [index, raw] of commands.entries()) {
+      const command = raw.trim();
+      if (/^FILL(?:\s|$)/u.test(command)) {
+        if (!this.hasCapability("FILL")) {
+          throw new Error("当前固件或串口模式不支持 FILL，请关闭油漆桶重新生成，或升级固件并启用 v2。");
+        }
+        if (!parseFillCommand(command)) throw new Error(`无效的油漆桶参数 ${command}`);
+      } else if (/^POLY(?:\s|$)/u.test(command)) {
+        const segments = parsePolyCommand(command);
+        if (!segments) throw new Error(`无效的折线指令 ${command}`);
+        if (this.hasCapability("POLY")) continue;
+        if (this.protocolVersionValue !== 1 || segments.some(({ dir }) => dir.length !== 1)) {
+          throw new Error("当前固件不支持此 POLY 指令，请升级固件并启用 v2。");
+        }
+        legacyLines.set(index, segments.map(({ dir, steps }) => {
+          const { dx, dy } = POLY_DIRECTION_DELTAS[dir];
+          return `L ${dx * steps} ${dy * steps}`;
+        }));
+      }
+    }
     this.isSending = true;
-    this.v2Paused = false;
+    this.pausedAt = null;
     this.v2Aborted = false;
 
     try {
@@ -2223,7 +2307,7 @@ export class SerialCommandSession {
       if (this.protocolVersionValue === 2) {
         await this.sendPipelinedV2(commands, options);
       } else {
-        await this.sendStopAndWaitV1(commands, options);
+        await this.sendStopAndWaitV1(commands, legacyLines, options);
       }
       this.flushPassiveDeviceLines(options.onDeviceLine);
     } finally {
@@ -2236,101 +2320,108 @@ export class SerialCommandSession {
 
   private async sendStopAndWaitV1(
     commands: string[],
+    legacyLines: Map<number, string[]>,
     options: SerialCommandSendOptions,
   ): Promise<void> {
     for (const [index, command] of commands.entries()) {
-      this.flushPassiveDeviceLines(options.onDeviceLine);
-      await options.beforeCommand?.();
-
-      if (options.shouldStop?.()) {
-        break;
+      for (const line of legacyLines.get(index) ?? [command]) {
+        await this.sendV1Command(line, index, options);
       }
-
-      let attempt = 0;
-      let sent = false;
-      const commandSequence = this.sequence;
-      const framedCommand = formatSequencedCommand(this.sessionId, commandSequence, command);
-
-      while (!sent) {
-        const port = this.port;
-        const lineEmitter = this.lineEmitter;
-        if (!port || !port.isOpen || !lineEmitter) {
-          throw new SerialDisconnectedError("Serial session is not open.");
-        }
-
-        const attemptAbort = new AbortController();
-        const abortAttempt = () => attemptAbort.abort();
-        this.interruptAckWait = abortAttempt;
-        options.onInterruptReady?.(abortAttempt);
-
-        this.beginForegroundDeviceLineCapture();
-        try {
-          const sentAt = Date.now();
-          const ackPromise = waitForAck(
-            lineEmitter,
-            port as unknown as SerialPort,
-            getAckTimeoutForCommand(
-              command,
-              options.ackTimeoutMs,
-              this.inputTiming,
-              this.basicPaletteState,
-            ),
-            {
-              sessionId: this.sessionId,
-              sequence: commandSequence,
-            },
-            {
-              ...(options.onDeviceLine ? { onDeviceLine: options.onDeviceLine } : {}),
-              onInterruptReady: (interrupt) => {
-                this.interruptAckWait = interrupt;
-                options.onInterruptReady?.(interrupt);
-              },
-            },
-          );
-          this.bytesTxTotal += await writeLine(port, framedCommand, { signal: attemptAbort.signal });
-          await ackPromise;
-          this.recordRtt(Math.max(0, Date.now() - sentAt));
-          sent = true;
-        } catch (error) {
-          if (options.shouldStop?.()) {
-            throw new Error("Execution stopped.");
-          }
-
-          if (error instanceof SerialDisconnectedError || !this.port?.isOpen) {
-            throw error;
-          }
-
-          if (isControllerInputReportFailure(error)) {
-            throw error;
-          }
-
-          if (attempt >= options.retries) {
-            throw error;
-          }
-
-          this.retriesTotal += 1;
-          const message = error instanceof Error ? error.message : String(error);
-          options.onDeviceLine?.(
-            `WARN retry command=${index + 1} attempt=${attempt + 1} reason=${message}`,
-          );
-          attempt += 1;
-        } finally {
-          this.endForegroundDeviceLineCapture();
-        }
-      }
-
-      this.ackedSeq = commandSequence;
-      this.execSeq = commandSequence;
       await options.onProgress?.({
         index: index + 1,
         total: commands.length,
         command,
       });
-      this.updateTimingStateForCommand(command);
-      this.sequence += 1;
-      this.lastUsedAtValue = Date.now();
-      this.emitMetrics(options.onMetrics);
     }
+  }
+
+  private async sendV1Command(command: string, index: number, options: SerialCommandSendOptions): Promise<void> {
+    this.flushPassiveDeviceLines(options.onDeviceLine);
+    await options.beforeCommand?.();
+
+    if (options.shouldStop?.()) {
+      throw new Error("Execution stopped.");
+    }
+
+    let attempt = 0;
+    let sent = false;
+    const commandSequence = this.sequence;
+    const framedCommand = formatSequencedCommand(this.sessionId, commandSequence, command);
+
+    while (!sent) {
+      const port = this.port;
+      const lineEmitter = this.lineEmitter;
+      if (!port || !port.isOpen || !lineEmitter) {
+        throw new SerialDisconnectedError("Serial session is not open.");
+      }
+
+      const attemptAbort = new AbortController();
+      const abortAttempt = () => attemptAbort.abort();
+      this.interruptAckWait = abortAttempt;
+      options.onInterruptReady?.(abortAttempt);
+
+      this.beginForegroundDeviceLineCapture();
+      try {
+        const sentAt = Date.now();
+        const ackPromise = waitForAck(
+          lineEmitter,
+          port as unknown as SerialPort,
+          getAckTimeoutForCommand(
+            command,
+            options.ackTimeoutMs,
+            this.inputTiming,
+            this.basicPaletteState,
+          ),
+          {
+            sessionId: this.sessionId,
+            sequence: commandSequence,
+          },
+          {
+            ...(options.onDeviceLine ? { onDeviceLine: options.onDeviceLine } : {}),
+            onInterruptReady: (interrupt) => {
+              this.interruptAckWait = interrupt;
+              options.onInterruptReady?.(interrupt);
+            },
+          },
+        );
+        this.bytesTxTotal += await writeLine(port, framedCommand, { signal: attemptAbort.signal });
+        await ackPromise;
+        this.recordRtt(Math.max(0, Date.now() - sentAt));
+        sent = true;
+      } catch (error) {
+        if (options.shouldStop?.()) {
+          throw new Error("Execution stopped.");
+        }
+
+        if (error instanceof SerialDisconnectedError || !this.port?.isOpen) {
+          throw error;
+        }
+
+        if (isControllerInputReportFailure(error)) {
+          throw error;
+        }
+
+        if (attempt >= options.retries) {
+          throw error;
+        }
+
+        this.retriesTotal += 1;
+        const message = error instanceof Error ? error.message : String(error);
+        options.onDeviceLine?.(
+          `WARN retry command=${index + 1} attempt=${attempt + 1} reason=${message}`,
+        );
+        attempt += 1;
+      } finally {
+        this.endForegroundDeviceLineCapture();
+      }
+    }
+
+    this.ackedSeq = commandSequence;
+    this.execSeq = commandSequence;
+    this.updateTimingStateForCommand(command);
+    this.sequence += 1;
+    this.lastUsedAtValue = Date.now();
+    this.emitMetrics(options.onMetrics);
   }
 
   private async sendPipelinedV2(
@@ -2460,11 +2551,11 @@ export class SerialCommandSession {
           this.updateTimingStateForCommand(cmd);
           this.lastUsedAtValue = Date.now();
           progressChain = progressChain.then(() =>
-            options.onProgress?.({
-              index: cmdIndex + 1,
-              total: commands.length,
-              command: cmd,
-            }),
+            options.onProgress?.({ index: cmdIndex + 1, total: commands.length, command: cmd }),
+          );
+          // Observe persistence failures immediately, even if no more EXECs arrive.
+          void progressChain.catch((error: unknown) =>
+            failBatch(error instanceof Error ? error : new Error(String(error))),
           );
         }
       }
@@ -2518,7 +2609,7 @@ export class SerialCommandSession {
             return;
           }
 
-          if (this.v2Paused) {
+          if (this.pausedAt !== null) {
             return;
           }
 
@@ -2541,7 +2632,7 @@ export class SerialCommandSession {
             .filter((entry) => !entry.acked && !entry.executed)
             .sort((a, b) => a.seq - b.seq);
           for (const entry of unackedEntries) {
-            if (settled || this.v2Paused || this.v2Aborted || options.shouldStop?.()) {
+            if (settled || this.pausedAt !== null || this.v2Aborted || options.shouldStop?.()) {
               break;
             }
             if (entry.acked || entry.executed) {
@@ -2567,7 +2658,7 @@ export class SerialCommandSession {
           // 2. Fill remaining sliding window while credits are available.
           while (
             !settled &&
-            !this.v2Paused &&
+            this.pausedAt === null &&
             !this.v2Aborted &&
             !options.shouldStop?.() &&
             nextToSendIndex < commands.length &&
@@ -2606,7 +2697,7 @@ export class SerialCommandSession {
               seq,
               sentAt: Date.now(),
               lastSentAt: 0,
-              ackedAt: null,
+              execStartedAt: null,
               acked: false,
               executed: false,
               attempts: 0,
@@ -2644,8 +2735,7 @@ export class SerialCommandSession {
           if (ack.status === V2AckStatus.OK || ack.status === V2AckStatus.DUP) {
             if (!entry.acked) {
               entry.acked = true;
-              entry.ackedAt = Date.now();
-              this.recordRtt(Math.max(0, entry.ackedAt - entry.sentAt));
+              this.recordRtt(Math.max(0, Date.now() - entry.sentAt));
             }
           } else if (ack.status === V2AckStatus.FULL) {
             this.rxCredits = 0;
@@ -2695,7 +2785,9 @@ export class SerialCommandSession {
         }
       } else if (frame.type === V2FrameType.EXEC) {
         if (ack.status === V2AckStatus.ABORTED) {
-          failBatch(new Error("Execution stopped."));
+          // Older boards flush the dependent tail before reporting the failed command.
+          if (!this.v2Aborted && frame.seq > ack.execSeq + 1) return;
+          failBatch(new Error(this.v2Aborted ? "Execution stopped." : "Device aborted execution."));
           return;
         }
         if (ack.status === V2AckStatus.ERR) {
@@ -2714,7 +2806,6 @@ export class SerialCommandSession {
         for (const entry of inFlight.values()) {
           if (entry.seq <= ack.ackedSeq && !entry.acked) {
             entry.acked = true;
-            entry.ackedAt = Date.now();
           }
         }
       }
@@ -2775,7 +2866,7 @@ export class SerialCommandSession {
       const now = Date.now();
 
       // Tier 1: Liveness watchdog (while active and not paused).
-      if (!this.v2Paused && now - this.lastValidRxAt >= livenessTimeoutMs) {
+      if (this.pausedAt === null && now - this.lastValidRxAt >= livenessTimeoutMs) {
         failBatch(
           new SerialLinkStallError(
             `Serial v2 link liveness timeout (${now - this.lastValidRxAt}ms without response).`,
@@ -2784,20 +2875,15 @@ export class SerialCommandSession {
         return;
       }
 
-      // Tier 2: Bounded execution ceiling for oldest unexecuted command.
-      if (!this.v2Paused) {
-        for (const entry of inFlight.values()) {
-          if (entry.acked && !entry.executed && entry.ackedAt !== null) {
-            const execElapsed = now - entry.ackedAt;
-            if (execElapsed > entry.commandTimeoutMs) {
-              failBatch(
-                new Error(
-                  `Timed out waiting for EXEC on command ${entry.commandIndex + 1} (${entry.command}) after ${entry.commandTimeoutMs}ms.`,
-                ),
-              );
-              return;
-            }
-          }
+      // ACK means queued. Only the first unexecuted command can be running.
+      const head = inFlight.get(highestReportedExecSeq + 1);
+      if (this.pausedAt === null && head?.acked) {
+        head.execStartedAt ??= now;
+        if (now - head.execStartedAt > head.commandTimeoutMs) {
+          failBatch(new Error(
+            `Timed out waiting for EXEC on command ${head.commandIndex + 1} (${head.command}) after ${head.commandTimeoutMs}ms.`,
+          ));
+          return;
         }
       }
 
@@ -2815,7 +2901,16 @@ export class SerialCommandSession {
     }, heartbeatIntervalMs);
 
     void pumpWindow();
-    await batchPromise;
+    try {
+      await batchPromise;
+    } catch (error) {
+      // A disconnected link may still be hot-resumable. Do not discard its queue.
+      if (this.v2Aborted || (this.isConnected && !(error instanceof SerialLinkStallError || error instanceof SerialDisconnectedError))) {
+        await this.abortAndConfirm();
+      }
+      await progressChain;
+      throw error;
+    }
   }
 }
 

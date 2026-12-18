@@ -41,7 +41,6 @@ import {
 } from "../serial/sender.js";
 import {
   TransportSupervisor,
-  type RecoveryPrefixResult,
   type SupervisorSnapshot,
   type TransportSupervisorOptions,
 } from "../serial/transportSupervisor.js";
@@ -423,84 +422,6 @@ export async function refreshFirmwareRootForFlash(): Promise<string> {
   return firmwareRoot;
 }
 
-export function createSupervisedRecoveryPrefixBuilder(input: {
-  batchCommands: string[];
-  originalCommands: string[];
-  resumePlan: ResumePlan;
-  progressMap?: number[] | null;
-  initialCompletedCommands?: number;
-  initialTailIndex?: number;
-}): (completedCommandCount: number) => RecoveryPrefixResult {
-  const {
-    batchCommands,
-    originalCommands,
-    resumePlan,
-    progressMap = null,
-    initialCompletedCommands = 0,
-    initialTailIndex = 0,
-  } = input;
-
-  return (batchCompletedCount: number): RecoveryPrefixResult => {
-    if (batchCompletedCount >= batchCommands.length) {
-      return { prefixCommands: [], resumeCommandIndex: batchCommands.length };
-    }
-
-    const originalCompletedCount = progressMap
-      ? batchCompletedCount > 0
-        ? (progressMap[Math.min(batchCompletedCount - 1, progressMap.length - 1)] ??
-            initialCompletedCommands)
-        : initialCompletedCommands
-      : batchCompletedCount;
-
-    try {
-      const recovery =
-        resumePlan.checkpoints && resumePlan.checkpoints.length > 0
-          ? createCommandLevelResumePlan({
-              commands: originalCommands,
-              resumePlan,
-              completedCommands: originalCompletedCount,
-            })
-          : buildRecoveryExecutionPlan({
-              commands: originalCommands,
-              resumePlan,
-              completedCommands: originalCompletedCount,
-            });
-      const origResumeIndex = recovery.resumedCheckpoint
-        ? recovery.resumedCheckpoint.commandIndex
-        : recovery.resumeSegment.bodyStartCommandIndex;
-      const origTailLength = Math.max(0, originalCommands.length - origResumeIndex);
-      const recoveryPrefixLength = Math.max(0, recovery.commands.length - origTailLength);
-      const recoveryPrefix = recovery.commands.slice(0, recoveryPrefixLength);
-
-      if (!progressMap) {
-        return {
-          prefixCommands: recoveryPrefix,
-          resumeCommandIndex: origResumeIndex,
-        };
-      }
-
-      const initialTailLength = Math.max(0, originalCommands.length - initialTailIndex);
-      const initialPrefixLength = Math.max(0, batchCommands.length - initialTailLength);
-      if (origResumeIndex >= initialTailIndex) {
-        return {
-          prefixCommands: recoveryPrefix,
-          resumeCommandIndex: initialPrefixLength + (origResumeIndex - initialTailIndex),
-        };
-      }
-
-      return {
-        prefixCommands: [
-          ...recoveryPrefix,
-          ...originalCommands.slice(origResumeIndex, initialTailIndex),
-        ],
-        resumeCommandIndex: initialPrefixLength,
-      };
-    } catch {
-      return { prefixCommands: [], resumeCommandIndex: batchCompletedCount };
-    }
-  };
-}
-
 export class ManagedSerialSessionSender implements SenderControls {
   private paused = false;
   private stopped = false;
@@ -530,27 +451,18 @@ export class ManagedSerialSessionSender implements SenderControls {
     void this.sessionManager.resumeActive?.().catch(() => undefined);
   }
 
-  stop(): void {
-    this.requestStop(false);
-  }
-
   forceStop(): void {
-    this.requestStop(true);
+    this.stop();
   }
 
-  private requestStop(forceDisconnect: boolean): void {
+  stop(): void {
     this.stopped = true;
     if (this.activeSupervisor) {
-      if (forceDisconnect) {
-        this.activeSupervisor.forceStop();
-        void this.sessionManager.disconnect({ force: true }).catch(() => undefined);
-      } else {
-        this.activeSupervisor.stop();
-      }
+      this.activeSupervisor.stop();
       return;
     }
 
-    if (!forceDisconnect && typeof this.sessionManager.abortActive === "function") {
+    if (typeof this.sessionManager.abortActive === "function") {
       const activeSession = this.sessionManager.getActiveSession?.();
       if (activeSession?.protocolVersion === 2 && activeSession.isConnected) {
         void this.sessionManager.abortActive().finally(() => {
@@ -578,7 +490,6 @@ export class ManagedSerialSessionSender implements SenderControls {
       onProgress?: (progress: { index: number; total: number; command: string }) => Promise<void> | void;
       onDeviceLine?: (line: string) => void;
       onStateChange?: (snapshot: SupervisorSnapshot) => void;
-      buildRecoveryPrefix?: (completedCommandCount: number) => Promise<RecoveryPrefixResult> | RecoveryPrefixResult;
     },
   ): Promise<void> {
     this.paused = false;
@@ -609,9 +520,6 @@ export class ManagedSerialSessionSender implements SenderControls {
               },
               ...(options.onProgress ? { onProgress: options.onProgress } : {}),
               ...(options.onDeviceLine ? { onDeviceLine: options.onDeviceLine } : {}),
-              ...(options.buildRecoveryPrefix
-                ? { buildRecoveryPrefix: options.buildRecoveryPrefix }
-                : {}),
               onStateChange: (snap) => {
                 notifyUpdate();
                 options.onStateChange?.(snap);
@@ -1921,10 +1829,6 @@ async function runManagedExecution(
     retries?: number;
     ackDelayMs?: number;
     errorAtCommand?: number;
-    originalCommands?: string[];
-    resumePlan?: ResumePlan;
-    initialCompletedCommands?: number;
-    initialTailIndex?: number;
   },
 ): Promise<void> {
   const ackTimeoutMs = normalizeAckTimeoutMs(body.ackTimeoutMs);
@@ -1953,29 +1857,11 @@ async function runManagedExecution(
         `INFO port=${body.portPath} baud=${body.baudRate ?? 115200}`,
       );
 
-      const effectiveResumePlan = body.resumePlan ?? execution.recoverySession?.resumePlan;
-      const effectiveOriginalCommands = body.originalCommands ?? body.commands;
-      const buildRecoveryPrefix = effectiveResumePlan
-        ? createSupervisedRecoveryPrefixBuilder({
-            batchCommands: body.commands,
-            originalCommands: effectiveOriginalCommands,
-            resumePlan: effectiveResumePlan,
-            progressMap: execution.progressMap,
-            ...(body.initialCompletedCommands !== undefined
-              ? { initialCompletedCommands: body.initialCompletedCommands }
-              : {}),
-            ...(body.initialTailIndex !== undefined
-              ? { initialTailIndex: body.initialTailIndex }
-              : {}),
-          })
-        : undefined;
-
       await sender.send(body.commands, {
         path: body.portPath,
         baudRate: body.baudRate ?? 115200,
         ackTimeoutMs,
         retries,
-        ...(buildRecoveryPrefix ? { buildRecoveryPrefix } : {}),
         onStateChange: (snap) => {
           const previousState = execution.supervisorState?.state ?? null;
           execution.supervisorState = snap;
@@ -2050,7 +1936,7 @@ async function runManagedExecution(
     const message = error instanceof Error ? error.message : String(error);
     execution.currentCommand = null;
 
-    if (execution.status === "stopping") {
+    if (execution.status === "stopping" && message === "Execution stopped.") {
       execution.status = "stopped";
       execution.error = null;
       appendManagedExecutionLine(execution, "INFO stopped");
@@ -2089,9 +1975,6 @@ async function startManagedExecution(body: {
   progressMap?: number[];
   totalCommands?: number;
   initialCompletedCommands?: number;
-  initialTailIndex?: number;
-  originalCommands?: string[];
-  resumePlan?: ResumePlan;
   recoverySession?: RecoverySessionRecord | null;
 }): Promise<Record<string, unknown>> {
   if (!Array.isArray(body.commands) || body.commands.length === 0) {
@@ -2153,10 +2036,6 @@ async function startManagedExecution(body: {
       retries: body.retries,
       ackDelayMs: body.ackDelayMs,
       errorAtCommand: body.errorAtCommand,
-      originalCommands: body.originalCommands,
-      resumePlan: body.resumePlan,
-      initialCompletedCommands: body.initialCompletedCommands,
-      initialTailIndex: body.initialTailIndex,
     }) as {
       commands: string[];
       target: ExecutionTarget;
@@ -2166,13 +2045,15 @@ async function startManagedExecution(body: {
       retries?: number;
       ackDelayMs?: number;
       errorAtCommand?: number;
-      originalCommands?: string[];
-      resumePlan?: ResumePlan;
-      initialCompletedCommands?: number;
-      initialTailIndex?: number;
     },
   );
-  execution.completionPromise = completionPromise;
+  execution.completionPromise = completionPromise.catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    execution.status = "failed";
+    execution.error = `恢复进度保存失败，请检查磁盘空间和权限。${message}`;
+    appendManagedExecutionLine(execution, `ERR ${execution.error}`);
+    broadcastExecutionSnapshot(true);
+  });
 
   return snapshotManagedExecution(execution);
 }
@@ -2444,8 +2325,6 @@ async function handleExecutionStart(
           errorAtCommand: body.errorAtCommand,
           totalCommands: commands.length,
           initialCompletedCommands: 0,
-          originalCommands: commands,
-          ...(resumePlan ? { resumePlan } : {}),
           recoverySession,
         }) as {
           commands: string[];
@@ -2459,8 +2338,6 @@ async function handleExecutionStart(
           progressMap?: number[];
           totalCommands?: number;
           initialCompletedCommands?: number;
-          originalCommands?: string[];
-          resumePlan?: ResumePlan;
           recoverySession?: RecoverySessionRecord | null;
         },
       ),
@@ -2590,6 +2467,7 @@ async function handleExecutionReset(response: ServerResponse): Promise<void> {
       }
 
       await executionToReset.completionPromise;
+      if (executionToReset.error) throw new Error(executionToReset.error);
     }
 
     resetManagedExecutionState();
@@ -2670,10 +2548,6 @@ async function handleRecoveryResume(
     applyRecoveryStatus(recoverySession, "running");
     await webRuntime.recoverySessions.flushSession(recoverySession);
 
-    const initialTailIndex = recoveryPlan.resumedCheckpoint
-      ? recoveryPlan.resumedCheckpoint.commandIndex
-      : recoveryPlan.resumeSegment.bodyStartCommandIndex;
-
     json(response, 200, {
       success: true,
       execution: await startManagedExecution({
@@ -2686,9 +2560,6 @@ async function handleRecoveryResume(
         progressMap: recoveryPlan.progressMap,
         totalCommands: recoverySession.totalCommands,
         initialCompletedCommands: recoverySession.completedCommands,
-        initialTailIndex,
-        originalCommands: commands,
-        resumePlan: recoverySession.resumePlan,
         recoverySession,
       }),
       recoverySession: summarizeRecoverySession(recoverySession),

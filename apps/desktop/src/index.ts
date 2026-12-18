@@ -3,20 +3,13 @@ import { stdin as input, stdout as output } from "node:process";
 import readline from "node:readline";
 
 import { generateDrawPlan } from "./app/generateDrawPlan.js";
-import {
-  buildRecoveryExecutionPlan,
-  createCommandLevelResumePlan,
-} from "./app/recovery.js";
 import { applyCliOptions, parseCliArgs, printHelp } from "./cli/args.js";
 import { loadProfile } from "./config/loadProfile.js";
 import { listPorts } from "./serial/listPorts.js";
-import {
-  TransportSupervisor,
-  type RecoveryPrefixResult,
-} from "./serial/transportSupervisor.js";
+import { TransportSupervisor } from "./serial/transportSupervisor.js";
 import { SimulatedAckSender } from "./simulator/sender.js";
 import { formatControllerInputFailureMessage } from "./protocol/timing.js";
-import type { ResumePlan, SenderControls } from "./types.js";
+import type { SenderControls } from "./types.js";
 import { ensureParentDirectory } from "./utils/fs.js";
 
 function formatDuration(ms: number): string {
@@ -79,42 +72,6 @@ async function loadCommandsFile(commandsFile: string): Promise<string[]> {
     .filter((line) => line.length > 0 && !line.startsWith("#"));
 }
 
-function createCliRecoveryPrefixBuilder(
-  commands: string[],
-  resumePlan: ResumePlan,
-): (completedCommandCount: number) => RecoveryPrefixResult {
-  return (completedCommandCount: number) => {
-    if (completedCommandCount >= commands.length) {
-      return { prefixCommands: [], resumeCommandIndex: commands.length };
-    }
-    try {
-      const recovery =
-        resumePlan.checkpoints && resumePlan.checkpoints.length > 0
-          ? createCommandLevelResumePlan({
-              commands,
-              resumePlan,
-              completedCommands: completedCommandCount,
-            })
-          : buildRecoveryExecutionPlan({
-              commands,
-              resumePlan,
-              completedCommands: completedCommandCount,
-            });
-      const resumeIndex = recovery.resumedCheckpoint
-        ? recovery.resumedCheckpoint.commandIndex
-        : recovery.resumeSegment.bodyStartCommandIndex;
-      const tailLength = Math.max(0, commands.length - resumeIndex);
-      const prefixLength = Math.max(0, recovery.commands.length - tailLength);
-      return {
-        prefixCommands: recovery.commands.slice(0, prefixLength),
-        resumeCommandIndex: resumeIndex,
-      };
-    } catch {
-      return { prefixCommands: [], resumeCommandIndex: completedCommandCount };
-    }
-  };
-}
-
 async function main(): Promise<void> {
   const cli = parseCliArgs(process.argv.slice(2));
 
@@ -145,7 +102,6 @@ async function main(): Promise<void> {
 
   const profile = applyCliOptions(await loadProfile(cli.profile), cli);
   let serializedCommands: string[];
-  let activeResumePlan: ResumePlan | null = null;
 
   if (cli.commandsFile) {
     serializedCommands = await loadCommandsFile(cli.commandsFile);
@@ -169,7 +125,6 @@ async function main(): Promise<void> {
 
     const plan = await generateDrawPlan(cli.image, profile, cli.previewScale);
     serializedCommands = plan.commands;
-    activeResumePlan = plan.resumePlan;
 
     if (cli.preview) {
       await ensureParentDirectory(cli.preview);
@@ -249,14 +204,6 @@ async function main(): Promise<void> {
         ...commonOptions,
         path: cli.port ?? "",
         baudRate: profile.baudRate,
-        ...(activeResumePlan
-          ? {
-              buildRecoveryPrefix: createCliRecoveryPrefixBuilder(
-                serializedCommands,
-                activeResumePlan,
-              ),
-            }
-          : {}),
         onStateChange: (snap) => {
           if (snap.state === "RECONNECTING" || snap.state === "RESYNCING") {
             output.write(

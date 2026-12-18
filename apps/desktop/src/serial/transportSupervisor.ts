@@ -36,19 +36,12 @@ export interface SupervisorSnapshot {
   metrics: TransportMetricsSnapshot | null;
 }
 
-export interface RecoveryPrefixResult {
-  prefixCommands: string[];
-  resumeCommandIndex?: number;
-}
-
 export interface TransportSupervisorOptions {
   listPorts?: () => Promise<SerialPortInfo[]>;
   sessionOptions?: SerialSessionOptions;
   reconnectGraceMs?: number;
   reconnectBackoffBaseMs?: number;
   reconnectBackoffMaxMs?: number;
-  btReconnectTimeoutMs?: number;
-  btPollIntervalMs?: number;
   drainWaitTimeoutMs?: number;
   onStateChange?: (snapshot: SupervisorSnapshot) => void;
   onMetrics?: (metrics: TransportMetricsSnapshot) => void;
@@ -67,7 +60,6 @@ export interface SupervisedSendOptions {
   onDeviceLine?: (line: string) => void;
   onMetrics?: (metrics: TransportMetricsSnapshot) => void;
   onStateChange?: (snapshot: SupervisorSnapshot) => void;
-  buildRecoveryPrefix?: (completedCommandCount: number) => Promise<RecoveryPrefixResult> | RecoveryPrefixResult;
 }
 
 function sleepAbortable(ms: number, shouldAbort: () => boolean): Promise<void> {
@@ -126,8 +118,6 @@ export class TransportSupervisor implements SenderControls {
   private readonly reconnectGraceMs: number;
   private readonly reconnectBackoffBaseMs: number;
   private readonly reconnectBackoffMaxMs: number;
-  private readonly btReconnectTimeoutMs: number;
-  private readonly btPollIntervalMs: number;
   private readonly drainWaitTimeoutMs: number;
 
   constructor(private readonly options: TransportSupervisorOptions = {}) {
@@ -135,8 +125,6 @@ export class TransportSupervisor implements SenderControls {
     this.reconnectGraceMs = options.reconnectGraceMs ?? 60_000;
     this.reconnectBackoffBaseMs = options.reconnectBackoffBaseMs ?? 250;
     this.reconnectBackoffMaxMs = options.reconnectBackoffMaxMs ?? 4_000;
-    this.btReconnectTimeoutMs = options.btReconnectTimeoutMs ?? 15_000;
-    this.btPollIntervalMs = options.btPollIntervalMs ?? 250;
     this.drainWaitTimeoutMs = options.drainWaitTimeoutMs ?? 5_000;
   }
 
@@ -184,23 +172,14 @@ export class TransportSupervisor implements SenderControls {
     this.stopped = true;
     const active = this.session;
     if (active?.protocolVersion === 2 && active.isConnected) {
-      void active
-        .sendControlOp(V2CtrlOp.ABORT)
-        .then((ack) => {
-          if (!ack && this.session === active && active.isConnected) {
-            return active.close().catch(() => undefined);
-          }
-          return undefined;
-        })
-        .catch(() => active.close().catch(() => undefined));
+      void active.sendControlOp(V2CtrlOp.ABORT);
       return;
     }
     void active?.close().catch(() => undefined);
   }
 
   forceStop(): void {
-    this.stopped = true;
-    void this.session?.close().catch(() => undefined);
+    this.stop();
   }
 
   async close(): Promise<void> {
@@ -264,46 +243,8 @@ export class TransportSupervisor implements SenderControls {
       }
       return null;
     } catch {
-      return this.currentPortPath;
+      return null;
     }
-  }
-
-  private async ensureBtReadyAfterReconnect(
-    session: SerialCommandSession,
-    sendOptions: SupervisedSendOptions,
-    logLine: (line: string) => void,
-  ): Promise<void> {
-    if (session.protocolVersion === 2 && session.btState === "READY") {
-      return;
-    }
-
-    logLine(`WARN supervisor=bt_recover state=${session.btState} action=BT_RESET_LAST_PEER`);
-    await session.send(["BT RESET LAST-PEER"], {
-      ackTimeoutMs: Math.max(sendOptions.ackTimeoutMs, 20_000),
-      retries: 1,
-      onDeviceLine: logLine,
-      shouldStop: () => this.stopped,
-    });
-
-    if (session.protocolVersion !== 2) {
-      return;
-    }
-
-    const deadline = Date.now() + this.btReconnectTimeoutMs;
-    while (!this.stopped && Date.now() < deadline) {
-      const pong = await session.ping();
-      if (pong && session.btState === "READY") {
-        logLine("INFO supervisor=bt_ready");
-        return;
-      }
-      await sleepAbortable(this.btPollIntervalMs, () => this.stopped);
-    }
-
-    if (this.stopped) {
-      throw new Error("Execution stopped.");
-    }
-
-    throw new SerialBtLinkError("Bluetooth controller did not reach READY state during auto-recovery.");
   }
 
   async send(commands: string[], sendOptions: SupervisedSendOptions): Promise<void> {
@@ -423,7 +364,7 @@ export class TransportSupervisor implements SenderControls {
         this.setState("READY", sendOptions);
         return;
       } catch (error) {
-        if (this.stopped || (error instanceof Error && error.message === "Execution stopped.")) {
+        if (error instanceof Error && error.message === "Execution stopped.") {
           this.setState("READY", sendOptions);
           throw new Error("Execution stopped.");
         }
@@ -431,7 +372,14 @@ export class TransportSupervisor implements SenderControls {
         const reason = error instanceof Error ? error.message : String(error);
         const btFailure = error instanceof SerialBtLinkError || isControllerInputReportFailure(error);
 
-        if (!isRecoverableTransportError(error)) {
+        // A Bluetooth reconnect or a reboot does not re-center the game's cursor.
+        // Only a live, unchanged USB session has a trustworthy position.
+        if (btFailure || (session.protocolVersion === 1 && isRecoverableTransportError(error))) {
+          this.lastError = `${reason} 请重新进入绘图页，确认光标居中、画笔和色盘已复位后再继续。`;
+          this.setState("FAILED", sendOptions);
+          throw new Error(this.lastError, { cause: error });
+        }
+        if (this.stopped || !isRecoverableTransportError(error)) {
           this.lastError = reason;
           this.setState("FAILED", sendOptions);
           throw error;
@@ -444,14 +392,10 @@ export class TransportSupervisor implements SenderControls {
           `WARN supervisor=reconnecting completed=${completedCount}/${commands.length} reason=${reason}`,
         );
 
-        const wasV2 = session.protocolVersion === 2;
-        if (btFailure && wasV2 && session.isConnected) {
-          // Clear queued commands cleanly before BT reset, keeping the link alive.
-          await session.sendControlOp(V2CtrlOp.ABORT).catch(() => undefined);
-        } else {
-          await session.close().catch(() => undefined);
-          this.session = null;
-        }
+        const caps = session.currentCapabilities;
+        const timeouts = session.pendingTimeouts();
+        await session.close({ preserveDeviceSession: true });
+        this.session = null;
 
         const deadline = Date.now() + this.reconnectGraceMs;
         let delayMs = this.reconnectBackoffBaseMs;
@@ -460,17 +404,12 @@ export class TransportSupervisor implements SenderControls {
         while (!this.stopped && Date.now() < deadline) {
           this.reconnectAttempts += 1;
 
-          // If BT failed on a still-open v2 session, reuse it directly.
-          if (btFailure && this.session?.isConnected) {
-            reconnectedSession = this.session;
-            break;
-          }
-
           const candidatePath = await this.resolvePortPathForReconnect();
           if (candidatePath) {
             const candidate = createSession(candidatePath, {
               ...(lastKnownSessionId ? { resumeSessionId: lastKnownSessionId } : {}),
               ...(lastKnownV2Baud ? { resumeV2Baud: lastKnownV2Baud } : {}),
+              ...(caps ? { resumeCapabilities: caps } : {}),
             });
             try {
               await candidate.open(logLine);
@@ -498,14 +437,14 @@ export class TransportSupervisor implements SenderControls {
         }
 
         if (this.stopped) {
-          await reconnectedSession?.close().catch(() => undefined);
-          throw new Error("Execution stopped.");
+          await reconnectedSession?.close({ preserveDeviceSession: true });
+          throw new Error("串口已断开，无法确认设备已经停笔，请检查原设备。");
         }
 
         if (!reconnectedSession) {
           this.setState("FAILED", sendOptions);
           throw new SerialDisconnectedError(
-            `Auto-reconnect timed out after ${this.reconnectGraceMs}ms: ${reason}`,
+            `Auto-reconnect timed out after ${this.reconnectGraceMs}ms: ${reason} 未确认停笔，请检查原设备。`,
           );
         }
 
@@ -515,95 +454,70 @@ export class TransportSupervisor implements SenderControls {
         this.currentPortPath = reconnectedSession.portPath;
         this.setState("RESYNCING", sendOptions);
 
-        const sameDeviceSession =
-          !btFailure &&
-          reconnectedSession.protocolVersion === 2 &&
-          lastKnownSessionId !== undefined &&
-          reconnectedSession.lastObservedDeviceSessionId === lastKnownSessionId &&
-          reconnectedSession.btState === "READY";
-
-        if (sameDeviceSession) {
-          // Hot-resume: ESP32 stayed alive & BT stayed READY -> reconcile exec_seq/acked_seq with zero duplicates!
-          const deviceExecSeq = reconnectedSession.lastExecutedSeq;
-          let deviceAckedSeq = reconnectedSession.lastAckedSeq;
-
-          const reconcileExecSeq = async (observedExecSeq: number) => {
-            const absoluteExecuted = Math.min(
-              commands.length,
-              batchStartIndex + Math.max(0, observedExecSeq - seqOffsetForMainBatch),
-            );
-            while (completedCount < absoluteExecuted) {
-              completedCount += 1;
-              const cmd = commands[completedCount - 1] ?? "";
-              await sendOptions.onProgress?.({
-                index: completedCount,
-                total: commands.length,
-                command: cmd,
-              });
-            }
-          };
-
-          await reconcileExecSeq(deviceExecSeq);
-
-          // Wait briefly for any commands already accepted into ESP32's ring buffer before disconnect to finish executing.
-          const drainDeadline = Date.now() + this.drainWaitTimeoutMs;
-          while (
-            !this.stopped &&
-            reconnectedSession.lastExecutedSeq < deviceAckedSeq &&
-            Date.now() < drainDeadline
-          ) {
-            const pong = await reconnectedSession.ping();
-            if (!pong) {
-              break;
-            }
-            deviceAckedSeq = Math.max(deviceAckedSeq, pong.ackedSeq);
-            await reconcileExecSeq(pong.execSeq);
-            if (pong.execSeq >= deviceAckedSeq) {
-              break;
-            }
-            await sleepAbortable(40, () => this.stopped);
+        const current = reconnectedSession;
+        const isOriginalSession = () =>
+          current.protocolVersion === 2 &&
+          current.lastObservedDeviceSessionId === lastKnownSessionId;
+        const requireManualResume = async (): Promise<never> => {
+          if (isOriginalSession()) {
+            await current.sendControlOp(V2CtrlOp.ABORT);
+          } else {
+            await current.close({ preserveDeviceSession: true });
           }
-
-          // Start next sequence strictly after the highest sequence accepted by ESP32.
-          const nextSeq = Math.max(deviceAckedSeq + 1, reconnectedSession.lastExecutedSeq + 1);
-          // Re-instantiate session handle isn't needed; re-sync sequence directly via a tiny fresh wrapper?
-          // Wait: SerialCommandSession starts at `initialSequence`, so we reopen only? No, keep the live port!
-          // Let's advance sequence via a dedicated method on SerialCommandSession!
-          reconnectedSession.syncSequenceAfterHotResume(nextSeq);
-          logLine(
-            `INFO supervisor=hot_resync_ok port=${reconnectedSession.portPath} completed=${completedCount}/${commands.length} next_seq=${nextSeq}`,
-          );
-          continue;
+          this.lastError = "无法确认原绘制进度。请检查设备已停笔，重新进入绘图页，确认光标居中、画笔和色盘已复位后再继续。";
+          this.setState("FAILED", sendOptions);
+          throw new Error(this.lastError);
+        };
+        if (!isOriginalSession() || current.btState !== "READY") {
+          return requireManualResume();
         }
 
-        // Cold recovery: ESP32 rebooted OR BT link dropped -> ensure BT READY + run atomic cursor-rehome prefix!
+        // Drain the accepted prefix. Never give a new sequence to an accepted command.
+        const accepted = current.lastAckedSeq;
+        const confirmed = seqOffsetForMainBatch + completedCount - batchStartIndex;
+        if (current.lastExecutedSeq < confirmed || accepted > seqOffsetForMainBatch + remaining.length) {
+          return requireManualResume();
+        }
+        // A long POLY or palette edit can exceed the default drain timeout on its own.
+        const nextDeadline = () =>
+          Date.now() + Math.max(this.drainWaitTimeoutMs, timeouts.get(current.lastExecutedSeq + 1) ?? 0);
+        let deadlineWithoutProgress = nextDeadline();
+        while (current.lastExecutedSeq < accepted) {
+          if (this.stopped) {
+            await current.abortAndConfirm();
+            throw new Error("Execution stopped.");
+          }
+          if (this.paused) {
+            await this.waitWhilePaused();
+            deadlineWithoutProgress = nextDeadline();
+            continue;
+          }
+          const prior = current.lastExecutedSeq;
+          const pong = await current.ping();
+          if (!pong || !isOriginalSession() || current.btState !== "READY" || pong.ackedSeq !== accepted) {
+            return requireManualResume();
+          }
+          if (pong.execSeq > prior) deadlineWithoutProgress = nextDeadline();
+          if (Date.now() >= deadlineWithoutProgress) return requireManualResume();
+          if (pong.execSeq < accepted) await sleepAbortable(40, () => this.stopped);
+        }
+        if (current.lastExecutedSeq !== accepted) return requireManualResume();
+        const drainedEnd = batchStartIndex + accepted - seqOffsetForMainBatch;
+        current.syncAfterHotResume(session, commands.slice(completedCount, drainedEnd));
+        while (completedCount < drainedEnd) {
+          completedCount += 1;
+          await sendOptions.onProgress?.({
+            index: completedCount,
+            total: commands.length,
+            command: commands[completedCount - 1]!,
+          });
+        }
         logLine(
-          `INFO supervisor=cold_resync device_session=${reconnectedSession.lastObservedDeviceSessionId ?? "none"} expected=${lastKnownSessionId ?? "none"} bt=${reconnectedSession.btState}`,
+          `INFO supervisor=hot_resync_ok port=${current.portPath} completed=${completedCount}/${commands.length} next_seq=${current.currentSequence}`,
         );
-        // Fresh session id if device rebooted or was aborted on BT recovery.
-        reconnectedSession.resetLogicalSession();
-        await this.ensureBtReadyAfterReconnect(reconnectedSession, sendOptions, logLine);
-
-        if (sendOptions.buildRecoveryPrefix) {
-          const recovery = await sendOptions.buildRecoveryPrefix(completedCount);
-          if (recovery.resumeCommandIndex !== undefined) {
-            completedCount = Math.max(0, Math.min(commands.length, recovery.resumeCommandIndex));
-          }
-          if (recovery.prefixCommands.length > 0) {
-            logLine(
-              `INFO supervisor=running_recovery_prefix commands=${recovery.prefixCommands.length} resume_at=${completedCount}`,
-            );
-            await reconnectedSession.send(recovery.prefixCommands, {
-              ackTimeoutMs: sendOptions.ackTimeoutMs,
-              retries: sendOptions.retries,
-              onDeviceLine: logLine,
-              onMetrics: emitMetrics,
-              beforeCommand: () => this.waitWhilePaused(),
-              shouldStop: () => this.stopped,
-            });
-          }
-        }
       }
     }
+    if (this.stopped) throw new Error("Execution stopped.");
+    this.setState("READY", sendOptions);
   }
 }

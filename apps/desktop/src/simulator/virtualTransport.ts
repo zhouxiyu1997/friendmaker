@@ -427,16 +427,12 @@ export class VirtualEsp32Firmware {
       } else if (op === V2CtrlOp.ABORT) {
         this.paused = false;
         this.commandQueue = [];
+        this.ackedSeq = this.execSeq;
         this.stopExecWorker();
       } else if (op === V2CtrlOp.QUIET_ON) {
         this.quietMode = true;
       } else if (op === V2CtrlOp.QUIET_OFF) {
         this.quietMode = false;
-      } else if (op === V2CtrlOp.EXIT_V2) {
-        this.mode = "v1";
-        this.uartBaud = 115200;
-        this.quietMode = false;
-        this.decoder.reset();
       }
 
       const ackWire = encodeAckWireFrame(V2FrameType.ACK, frame.sessionId, frame.seq, {
@@ -449,6 +445,13 @@ export class VirtualEsp32Firmware {
         text: "",
       });
       this.emitToHost(ackWire, { allowCorrupt: false });
+      // As on the ESP32, send the ACK at the old baud before reverting.
+      if (op === V2CtrlOp.EXIT_V2) {
+        this.mode = "v1";
+        this.uartBaud = 115200;
+        this.quietMode = false;
+        this.decoder.reset();
+      }
       return;
     }
 
@@ -597,6 +600,7 @@ export class VirtualEsp32Firmware {
     }
 
     if (!result.ok) {
+      this.ackedSeq = this.execSeq;
       this.emitToHost(
         encodeAckWireFrame(V2FrameType.EXEC, this.currentSessionId, item.seq, {
           status: V2AckStatus.ERR,
